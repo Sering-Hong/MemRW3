@@ -2,5 +2,6 @@ mod fft;
 mod legend;
 mod line_dialog;
 mod panel;
+mod step_metrics;
 
 pub use panel::*;

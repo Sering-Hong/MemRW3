@@ -239,6 +239,20 @@ impl TableNode {
         }
     }
 
+    /// Highest refresh rate among enabled leaves in this subtree, Hz.
+    pub fn max_refresh_hz(&self) -> Option<u32> {
+        let own = self
+            .leaf
+            .as_ref()
+            .filter(|leaf| leaf.enabled)
+            .map(|leaf| leaf.refresh_hz);
+        self.children
+            .iter()
+            .filter_map(TableNode::max_refresh_hz)
+            .chain(own)
+            .max()
+    }
+
     pub fn collect_removals(&self, removals: &mut Vec<(usize, bool)>) {
         if let Some(leaf) = &self.leaf {
             removals.push((leaf.variable_id, leaf.enabled));

@@ -113,6 +113,13 @@ impl MemRWPlugin for TablePluginState {
         egui::vec2(720.0, 420.0)
     }
 
+    fn latest_refresh_hz(&self) -> Option<u32> {
+        self.roots
+            .iter()
+            .filter_map(TableNode::max_refresh_hz)
+            .max()
+    }
+
     fn supports_composite_variables(&self) -> bool {
         true
     }

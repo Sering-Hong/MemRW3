@@ -103,13 +103,58 @@ pub struct ChartPluginState {
     interval_enabled: bool,
     cursor_a: f64,
     cursor_b: f64,
-    stats_cache: Vec<(String, crate::ui::debug_tools::IntervalStats)>,
+    measure_cache: Vec<MeasureRow>,
     stats_updated: Instant,
+    step_feedback: Option<usize>,
+    step_target: Option<usize>,
+    step_band: f64,
+    step_cache: Option<super::step_metrics::StepMetrics>,
+    dragging_cursor: Option<CursorHandle>,
+    last_plot_frame: Option<egui::Rect>,
     export_pending: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     export_status: String,
     x_edit: String,
     y_min_edit: String,
     y_max_edit: String,
+}
+
+/// Measurement cursor being dragged on the plot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorHandle {
+    A,
+    B,
+}
+
+/// One curve's readout at the measurement cursors.
+struct MeasureRow {
+    name: String,                                 // 曲线名
+    color: Color32,                               // 曲线颜色
+    at_a: Option<f64>,                            // A 处最近样本值
+    at_b: Option<f64>,                            // B 处最近样本值
+    stats: crate::ui::debug_tools::IntervalStats, // A/B 区间统计
+}
+
+/// Pick the measurement cursor within `radius` px of `pointer_x`, nearest first.
+fn cursor_near(
+    pointer_x: f32,
+    frame: egui::Rect,
+    bounds: (f64, f64),
+    cursors: (f64, f64),
+    radius: f32,
+) -> Option<CursorHandle> {
+    let span = bounds.1 - bounds.0;
+    if !(span.is_finite() && span > 0.0) {
+        return None;
+    }
+    let to_screen = |x: f64| frame.left() + ((x - bounds.0) / span) as f32 * frame.width();
+    let da = (to_screen(cursors.0) - pointer_x).abs();
+    let db = (to_screen(cursors.1) - pointer_x).abs();
+    match (da <= radius, db <= radius) {
+        (true, true) if db < da => Some(CursorHandle::B),
+        (true, _) => Some(CursorHandle::A),
+        (false, true) => Some(CursorHandle::B),
+        (false, false) => None,
+    }
 }
 
 impl Default for ChartPluginState {
@@ -153,8 +198,14 @@ impl Default for ChartPluginState {
             interval_enabled: false,
             cursor_a: 0.0,
             cursor_b: 1.0,
-            stats_cache: Vec::new(),
+            measure_cache: Vec::new(),
             stats_updated: Instant::now(),
+            step_feedback: None,
+            step_target: None,
+            step_band: 2.0,
+            step_cache: None,
+            dragging_cursor: None,
+            last_plot_frame: None,
             export_pending: None,
             export_status: String::new(),
             x_edit: String::new(),
@@ -323,7 +374,8 @@ impl MemRWPlugin for ChartPluginState {
             legend.data_history.clear();
             legend.plot_bridge = None;
         }
-        self.stats_cache.clear();
+        self.measure_cache.clear();
+        self.step_cache = None;
         self.stats_updated = Instant::now() - std::time::Duration::from_secs(1);
         self.auto_scroll = true;
         self.td_plot_bounds = None;
@@ -1103,9 +1155,12 @@ fn history_tools(ui: &mut Ui, state: &mut ChartPluginState) {
     }
     ui.horizontal_wrapped(|ui| {
         if ui
-            .checkbox(&mut state.interval_enabled, "A/B 区间统计")
+            .checkbox(&mut state.interval_enabled, "测量游标 A/B")
             .changed()
         {
+            if state.interval_enabled && !cursors_in_view(state) {
+                place_cursors_in_view(state);
+            }
             state.stats_updated = Instant::now() - std::time::Duration::from_secs(1);
         }
         if state.interval_enabled {
@@ -1125,7 +1180,14 @@ fn history_tools(ui: &mut Ui, state: &mut ChartPluginState) {
                 "时间差 {:.6} s",
                 (state.cursor_b - state.cursor_a).abs()
             ));
-            ui.label("Shift+点击设 A；Ctrl+点击设 B");
+            if ui
+                .button("放到视图中")
+                .on_hover_text("把 A/B 放到当前视图的 1/3 和 2/3 处")
+                .clicked()
+            {
+                place_cursors_in_view(state);
+            }
+            ui.label("拖动竖线移动游标（吸附到样本）；Shift/Ctrl+点击设 A/B");
         }
         let all = ui
             .add_enabled(
@@ -1181,48 +1243,262 @@ fn history_tools(ui: &mut Ui, state: &mut ChartPluginState) {
     });
     if state.interval_enabled {
         if state.stats_updated.elapsed().as_millis() >= 250 {
-            state.stats_cache = state
-                .legends
-                .iter()
-                .map(|l| {
-                    (
-                        l.curve_name.clone(),
-                        crate::ui::debug_tools::IntervalStats::calculate(
-                            l.data_history.iter().map(|p| (p.x, p.y)),
-                            state.cursor_a,
-                            state.cursor_b,
-                        ),
-                    )
-                })
-                .collect();
+            refresh_measurements(state);
             state.stats_updated = Instant::now();
         }
+        let dt = (state.cursor_b - state.cursor_a).abs();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Δt = {}", fmt_duration(dt)));
+            if dt > 0.0 {
+                ui.label(format!("1/Δt = {:.3} Hz", 1.0 / dt));
+            }
+        });
         egui::ScrollArea::both()
             .id_salt("interval_stats")
-            .max_height(85.0)
+            .max_height(110.0)
             .show(ui, |ui| {
                 egui::Grid::new("interval_stats_grid")
                     .striped(true)
                     .show(ui, |ui| {
-                        for title in ["曲线", "有效样本", "最小值", "最大值", "均值", "峰峰值"]
-                        {
+                        for title in [
+                            "曲线",
+                            "A 值",
+                            "B 值",
+                            "B−A",
+                            "最小值",
+                            "最大值",
+                            "均值",
+                            "峰峰值",
+                            "RMS",
+                            "样本",
+                        ] {
                             ui.strong(title);
                         }
                         ui.end_row();
-                        for (name, stats) in &state.stats_cache {
-                            ui.label(name);
-                            ui.label(stats.count.to_string());
-                            for value in [stats.min, stats.max, stats.mean, stats.max - stats.min] {
-                                ui.label(if stats.count == 0 {
-                                    "—".into()
-                                } else {
-                                    format!("{value:.6}")
-                                });
+                        for row in &state.measure_cache {
+                            ui.label(RichText::new(&row.name).color(row.color));
+                            ui.label(fmt_measure(row.at_a));
+                            ui.label(fmt_measure(row.at_b));
+                            ui.label(fmt_measure(row.at_a.zip(row.at_b).map(|(a, b)| b - a)));
+                            let stats = &row.stats;
+                            let valid = stats.count > 0;
+                            for value in [
+                                stats.min,
+                                stats.max,
+                                stats.mean,
+                                stats.max - stats.min,
+                                stats.rms,
+                            ] {
+                                ui.label(fmt_measure(valid.then_some(value)));
                             }
+                            ui.label(stats.count.to_string());
                             ui.end_row();
                         }
                     });
             });
+        step_metrics_ui(ui, state);
+    }
+}
+
+/// Recompute the per-curve measurement rows and the step metrics.
+fn refresh_measurements(state: &mut ChartPluginState) {
+    let (a, b) = (state.cursor_a, state.cursor_b);
+    state.measure_cache = state
+        .legends
+        .iter()
+        .filter(|legend| legend.visible)
+        .map(|legend| MeasureRow {
+            name: legend.curve_name.clone(),
+            color: legend.color,
+            at_a: value_at(&legend.data_history, a),
+            at_b: value_at(&legend.data_history, b),
+            stats: crate::ui::debug_tools::IntervalStats::calculate(
+                legend.data_history.iter().map(|p| (p.x, p.y)),
+                a,
+                b,
+            ),
+        })
+        .collect();
+    let len = state.legends.len();
+    state.step_feedback = state.step_feedback.filter(|&index| index < len);
+    state.step_target = state.step_target.filter(|&index| index < len);
+    state.step_cache = state.step_feedback.and_then(|index| {
+        let feedback = interval_points(&state.legends[index].data_history, a, b);
+        let target = state
+            .step_target
+            .map(|index| interval_points(&state.legends[index].data_history, a, b));
+        super::step_metrics::step_metrics(&feedback, target.as_deref(), a, b, state.step_band)
+    });
+}
+
+fn step_metrics_ui(ui: &mut Ui, state: &mut ChartPluginState) {
+    let colors = theme::palette(ui);
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("阶跃指标");
+        ui.label("反馈");
+        changed |= curve_combo(
+            ui,
+            "step_feedback",
+            &state.legends,
+            &mut state.step_feedback,
+            "选择",
+        );
+        ui.label("目标");
+        changed |= curve_combo(
+            ui,
+            "step_target",
+            &state.legends,
+            &mut state.step_target,
+            "无（用尾段均值）",
+        );
+        ui.label("误差带 ±");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut state.step_band)
+                    .speed(0.1)
+                    .range(0.0..=f64::MAX),
+            )
+            .changed();
+    });
+    if changed {
+        state.stats_updated = Instant::now() - std::time::Duration::from_secs(1);
+    }
+    match (&state.step_feedback, &state.step_cache) {
+        (None, _) => {
+            ui.label(
+                RichText::new("选反馈曲线后，以 A 为阶跃时刻计算上升时间、超调和调节时间")
+                    .size(11.0)
+                    .color(colors.text_muted),
+            );
+        }
+        (Some(_), None) => {
+            ui.label(RichText::new("区间内样本不足或没有阶跃").color(colors.warning));
+        }
+        (Some(_), Some(m)) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "初值 {} → 终值 {}",
+                    fmt_value(m.initial),
+                    fmt_value(m.final_value)
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "上升 10–90% {}",
+                    m.rise_time.map(fmt_duration).unwrap_or_else(|| "—".into())
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "超调 {} ({:.1}%)",
+                    fmt_value(m.overshoot),
+                    m.overshoot_pct
+                ));
+                ui.separator();
+                match m.settling_time {
+                    Some(t) => ui.label(format!("调节时间 {}", fmt_duration(t))),
+                    None => {
+                        ui.label(RichText::new("到 B 仍未稳定在误差带内").color(colors.warning))
+                    }
+                };
+                ui.separator();
+                ui.label(format!("稳态误差 {}", fmt_value(m.steady_error)));
+            })
+            .response
+            .on_hover_text(
+                "调节时间：从 A 到反馈最后一次离开 ±误差带后的下一个样本。\
+                 只看位置误差，不含固件到位判定里的速度条件。",
+            );
+        }
+    }
+}
+
+/// Curve selector; returns true when the selection changed.
+fn curve_combo(
+    ui: &mut Ui,
+    id: &str,
+    legends: &[ChartLegend],
+    selected: &mut Option<usize>,
+    none_label: &str,
+) -> bool {
+    let before = *selected;
+    let text = selected
+        .and_then(|index| legends.get(index))
+        .map(|legend| legend.curve_name.clone())
+        .unwrap_or_else(|| none_label.to_owned());
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, None, none_label);
+            for (index, legend) in legends.iter().enumerate() {
+                ui.selectable_value(selected, Some(index), &legend.curve_name);
+            }
+        });
+    *selected != before
+}
+
+fn value_at(data: &std::collections::VecDeque<PlotPoint>, t: f64) -> Option<f64> {
+    (!data.is_empty() && t.is_finite()).then(|| find_point_at(data, t).1)
+}
+
+fn interval_points(
+    data: &std::collections::VecDeque<PlotPoint>,
+    a: f64,
+    b: f64,
+) -> Vec<(f64, f64)> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let start = data.partition_point(|point| point.x < lo);
+    data.iter()
+        .skip(start)
+        .take_while(|point| point.x <= hi)
+        .map(|point| (point.x, point.y))
+        .collect()
+}
+
+/// Nearest sample time among visible curves, for snapping cursors.
+fn snap_time(legends: &[ChartLegend], t: f64) -> f64 {
+    legends
+        .iter()
+        .filter(|legend| legend.visible && !legend.data_history.is_empty())
+        .map(|legend| find_point_at(&legend.data_history, t).0)
+        .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
+        .unwrap_or(t)
+}
+
+fn fmt_measure(value: Option<f64>) -> String {
+    value.map(fmt_value).unwrap_or_else(|| "—".into())
+}
+
+fn fmt_value(value: f64) -> String {
+    if value == 0.0 || (value.abs() >= 0.01 && value.abs() < 1e6) {
+        format!("{value:.4}")
+    } else {
+        format!("{value:.4e}")
+    }
+}
+
+fn fmt_duration(seconds: f64) -> String {
+    if seconds.abs() < 1.0 {
+        format!("{:.2} ms", seconds * 1000.0)
+    } else {
+        format!("{seconds:.4} s")
+    }
+}
+
+fn cursors_in_view(state: &ChartPluginState) -> bool {
+    state.td_plot_bounds.is_none_or(|(x_min, x_max, _, _)| {
+        let inside = |x: f64| x >= x_min && x <= x_max;
+        inside(state.cursor_a) || inside(state.cursor_b)
+    })
+}
+
+fn place_cursors_in_view(state: &mut ChartPluginState) {
+    if let Some((x_min, x_max, _, _)) = state.td_plot_bounds {
+        let span = x_max - x_min;
+        if span.is_finite() && span > 0.0 {
+            state.cursor_a = snap_time(&state.legends, x_min + span / 3.0);
+            state.cursor_b = snap_time(&state.legends, x_min + span * 2.0 / 3.0);
+            state.stats_updated = Instant::now() - std::time::Duration::from_secs(1);
+        }
     }
 }
 
@@ -1392,6 +1668,40 @@ fn render_chart_canvas(ui: &mut Ui, state: &mut ChartPluginState) {
     let mut cursor_labels: Option<CursorOverlay> = None;
     let cursor_line = theme::palette(ui).border_strong.linear_multiply(0.8);
 
+    // Grab a measurement cursor when the press starts on (or near) its line.
+    let (pointer_pos, primary_pressed, primary_down) = ui.ctx().input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+        )
+    });
+    let hovered_cursor = match (
+        state.interval_enabled,
+        pointer_pos,
+        state.last_plot_frame,
+        state.td_plot_bounds,
+    ) {
+        (true, Some(pos), Some(frame), Some(bounds)) if frame.contains(pos) => cursor_near(
+            pos.x,
+            frame,
+            (bounds.0, bounds.1),
+            (state.cursor_a, state.cursor_b),
+            6.0,
+        ),
+        _ => None,
+    };
+    if primary_pressed && hovered_cursor.is_some() {
+        state.dragging_cursor = hovered_cursor;
+    }
+    if !primary_down || !state.interval_enabled {
+        state.dragging_cursor = None;
+    }
+    let dragging_cursor = state.dragging_cursor;
+    if hovered_cursor.is_some() || dragging_cursor.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+
     let marker_colors = theme::palette(ui);
     let plot_response = Plot::new("chart_plot")
         .show_background(false)
@@ -1399,9 +1709,9 @@ fn render_chart_canvas(ui: &mut Ui, state: &mut ChartPluginState) {
         .show_axes([true, show_y_axis])
         .show_grid([true, true])
         .allow_zoom([true, true])
-        .allow_drag([true, true])
+        .allow_drag([dragging_cursor.is_none(), dragging_cursor.is_none()])
         .allow_scroll(false)
-        .allow_boxed_zoom(true)
+        .allow_boxed_zoom(dragging_cursor.is_none())
         .allow_double_click_reset(false)
         .x_axis_formatter(|t, _range| fmt_time(t.value))
         .y_axis_formatter(|v, _range| y_axis_fmt(v.value))
@@ -1449,6 +1759,17 @@ fn render_chart_canvas(ui: &mut Ui, state: &mut ChartPluginState) {
                 );
             }
             if let Some(cursor) = plot_ui.pointer_coordinate() {
+                if let Some(handle) = dragging_cursor {
+                    let t = snap_time(&state.legends, cursor.x);
+                    let slot = match handle {
+                        CursorHandle::A => &mut state.cursor_a,
+                        CursorHandle::B => &mut state.cursor_b,
+                    };
+                    if *slot != t {
+                        *slot = t;
+                        state.stats_updated = Instant::now() - std::time::Duration::from_secs(1);
+                    }
+                }
                 if state.interval_enabled && plot_ui.response().clicked() {
                     if plot_ui.ctx().input(|i| i.modifiers.shift) {
                         state.cursor_a = cursor.x;
@@ -1467,6 +1788,15 @@ fn render_chart_canvas(ui: &mut Ui, state: &mut ChartPluginState) {
                     let (dt, dv) = find_point_at(&legend.data_history, t);
                     data.push((legend.curve_name.clone(), dt, dv, legend.color));
                 }
+                for (index, (_, dt, dv, color)) in data.iter().enumerate() {
+                    plot_ui.points(
+                        Points::new("hover sample", PlotPoints::new(vec![[*dt, *dv]]))
+                            .id(egui::Id::new(("chart_hover_sample", index)))
+                            .color(*color)
+                            .radius(3.5_f32)
+                            .allow_hover(false),
+                    );
+                }
                 if !data.is_empty() {
                     cursor_labels = Some((screen.x, screen.y, data));
                 }
@@ -1480,7 +1810,7 @@ fn render_chart_canvas(ui: &mut Ui, state: &mut ChartPluginState) {
                 state.cursor_txt.clear();
             }
 
-            if plot_ui.response().drag_started() {
+            if plot_ui.response().drag_started() && dragging_cursor.is_none() {
                 state.auto_scroll = false;
                 state.td_plot_bounds = None;
             }
@@ -1528,6 +1858,7 @@ fn render_chart_canvas(ui: &mut Ui, state: &mut ChartPluginState) {
             }
         });
     let plot_frame = *plot_response.transform.frame();
+    state.last_plot_frame = Some(plot_frame);
     let plot_bounds = plot_response.transform.bounds();
     state.td_plot_bounds = Some((
         plot_bounds.min()[0],
@@ -2197,6 +2528,18 @@ mod tests {
             array_index: None,
             array_count: None,
         })
+    }
+
+    #[test]
+    fn cursor_near_picks_the_closest_handle_within_radius() {
+        use super::{CursorHandle, cursor_near};
+        let frame = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(1000.0, 300.0));
+        // 0..10 s over 1000 px: 100 px per second.
+        let pick = |x: f32| cursor_near(x, frame, (0.0, 10.0), (2.0, 2.05), 6.0);
+        assert_eq!(pick(300.0), Some(CursorHandle::A));
+        assert_eq!(pick(305.0), Some(CursorHandle::B));
+        assert_eq!(pick(320.0), None);
+        assert_eq!(cursor_near(300.0, frame, (5.0, 5.0), (2.0, 3.0), 6.0), None);
     }
 
     #[test]

@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::model::{LatestValue, RegisterReadRequest, RingBuffer};
+use crate::model::{
+    AcqMonitor, AcqStatsAccumulator, LatestValue, PlanCost, RegisterReadRequest, RingBuffer,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FirmwareImageKind {
@@ -35,7 +37,10 @@ impl FirmwareImageKind {
 /// Deduplicated: multiple variables may share the same address.
 pub struct AcqSlot {
     pub address: u64,
+    /// Read by a table/latest reader (polled at the table rate while streaming).
     pub needed_for_latest: bool,
+    /// Read by a chart/stream reader (read on every streaming cycle).
+    pub needed_for_stream: bool,
 }
 
 /// Maps one PooledVariable to its set of AcqSlots.
@@ -71,6 +76,10 @@ pub struct ProbeSession {
     /// Per-variable mapping: slots → lock-free ring buffer.
     pub var_mappings: Vec<VarSlotMapping>,
     pub timer: Instant,
+    /// Shared with the UI: table poll rate in, statistics snapshots out.
+    pub monitor: Arc<AcqMonitor>,
+    stats: AcqStatsAccumulator,
+    last_latest_poll: Option<Instant>,
 }
 
 impl Default for ProbeSession {
@@ -88,11 +97,22 @@ impl Default for ProbeSession {
             slot_values: Vec::new(),
             var_mappings: Vec::new(),
             timer: Instant::now(),
+            monitor: Arc::new(AcqMonitor::default()),
+            stats: AcqStatsAccumulator::default(),
+            last_latest_poll: None,
         }
     }
 }
 
 impl ProbeSession {
+    /// Session that publishes acquisition statistics through `monitor`.
+    pub fn with_monitor(monitor: Arc<AcqMonitor>) -> Self {
+        Self {
+            monitor,
+            ..Self::default()
+        }
+    }
+
     fn ensure_core(&mut self) -> Result<(), probe_rs::Error> {
         if self.cached_core.is_some() {
             return Ok(());
@@ -337,6 +357,7 @@ impl ProbeSession {
         if !self.connected || self.slots.is_empty() {
             return Ok(());
         }
+        let started = Instant::now();
         let ts = self.timer.elapsed().as_secs_f64();
         if let Err(error) = self.ensure_core() {
             let message = format!("获取核心失败: {error}");
@@ -344,75 +365,87 @@ impl ProbeSession {
             return Err(message);
         }
 
+        // Curves are read every cycle; table-only slots are polled at the table
+        // rate so a large table no longer slows the curves down.
+        let has_stream = publish_stream && self.slots.iter().any(|slot| slot.needed_for_stream);
+        let latest_due = !has_stream
+            || self.last_latest_poll.is_none_or(|last| {
+                started.saturating_duration_since(last) >= self.monitor.latest_poll_interval()
+            });
+        let stream_blocks = if has_stream {
+            plan_read_blocks(&self.slots, |slot| slot.needed_for_stream)
+        } else {
+            Vec::new()
+        };
+        let latest_blocks = if latest_due {
+            plan_read_blocks(&self.slots, |slot| {
+                if has_stream {
+                    slot.needed_for_latest && !slot.needed_for_stream
+                } else {
+                    publish_stream || slot.needed_for_latest
+                }
+            })
+        } else {
+            Vec::new()
+        };
+
         let core = self.cached_core.as_mut().expect("core was initialized");
-        let blocks = plan_read_blocks(&self.slots, publish_stream);
-        let read_result: Result<(), String> = (|| {
-            self.slot_values.resize(self.slots.len(), [0; 4]);
-            let mut buf: Vec<u32> = Vec::new();
-            for block in &blocks {
-                if block.words > 1 {
-                    buf.clear();
-                    buf.resize(block.words, 0);
-                    if core.read_32(block.start, &mut buf).is_ok() {
-                        for &(slot_index, word) in &block.members {
-                            self.slot_values[slot_index] = buf[word].to_le_bytes();
-                        }
-                        continue;
-                    }
-                    // Block read failed: fall back to the original per-word reads so
-                    // the error (if any) is reported for a concrete address.
+        self.slot_values.resize(self.slots.len(), [0; 4]);
+        let read = timed_read(core, &self.slots, &mut self.slot_values, &stream_blocks).and_then(
+            |stream_ms| {
+                timed_read(core, &self.slots, &mut self.slot_values, &latest_blocks)
+                    .map(|latest_ms| (stream_ms, latest_ms))
+            },
+        );
+        let (stream_ms, latest_ms) = match read {
+            Ok(times) => times,
+            Err(message) => {
+                self.invalidate_core();
+                self.last_error = Some(message.clone());
+                if publish_stream {
+                    self.stats.record_error(&message);
                 }
-                for &(slot_index, _) in &block.members {
-                    let address = self.slots[slot_index].address;
-                    match core.read_word_32(address) {
-                        Ok(v) => {
-                            self.slot_values[slot_index] = v.to_le_bytes();
-                        }
-                        Err(e) => {
-                            return Err(format!("读取 {address:#010x} 失败: {e}"));
-                        }
-                    }
-                }
+                return Err(message);
             }
-            Ok(())
-        })();
-        if let Err(message) = read_result {
-            self.invalidate_core();
-            self.last_error = Some(message.clone());
-            return Err(message);
+        };
+        if latest_due {
+            self.last_latest_poll = Some(started);
         }
 
         for mapping in &self.var_mappings {
-            if !(mapping.latest_enabled || publish_stream && mapping.stream_enabled) {
+            let push_stream = publish_stream && mapping.stream_enabled;
+            // Its slots were read this cycle either as stream slots or in the poll.
+            let store_latest = mapping.latest_enabled && (latest_due || push_stream);
+            if !(push_stream || store_latest) {
                 continue;
             }
-            let mut val = [0u8; 8];
-            let mut pos: usize = 0;
-            let size = (mapping.size as usize).min(8);
-            for (i, &slot_index) in mapping.slot_indices.iter().enumerate() {
-                let sv = &self.slot_values[slot_index];
-                if i == 0 {
-                    let start = mapping.byte_offset.min(3);
-                    let copy_len = (4 - start).min(size - pos);
-                    val[pos..pos + copy_len].copy_from_slice(&sv[start..start + copy_len]);
-                    pos += copy_len;
-                } else {
-                    let copy_len = 4.min(size - pos);
-                    val[pos..pos + copy_len].copy_from_slice(&sv[..copy_len]);
-                    pos += copy_len;
-                }
-                if pos >= size {
-                    break;
-                }
-            }
-            if publish_stream && mapping.stream_enabled {
+            let val = assemble_value(mapping, &self.slot_values);
+            if push_stream {
                 mapping.incoming.push((ts, val));
             }
-            if mapping.latest_enabled {
+            if store_latest {
                 mapping.latest.store(val);
             }
         }
+
+        if publish_stream {
+            self.stats.record_cycle(
+                started,
+                has_stream.then(|| (stream_ms, plan_cost(&stream_blocks))),
+                latest_due.then(|| (latest_ms, plan_cost(&latest_blocks))),
+            );
+            let target_hz = self.monitor.latest_poll_hz();
+            if let Some(snapshot) = self.stats.take_if_due(Instant::now(), target_hz) {
+                self.monitor.publish(snapshot);
+            }
+        }
         Ok(())
+    }
+
+    /// Called when streaming pauses so the gap is not counted as a period.
+    pub fn pause_statistics(&mut self) {
+        self.stats.reset_timing();
+        self.monitor.clear();
     }
 
     /// Perform a read-only core status request to verify that the physical link is alive.
@@ -550,14 +583,12 @@ fn block_mergeable(address: u64) -> bool {
     (BLOCK_RAM_START..BLOCK_RAM_END).contains(&address)
 }
 
-/// Group the slots needed in this cycle into block reads.
+/// Group the selected slots into block reads.
 ///
 /// Slots outside RAM, or separated by more than [`BLOCK_MAX_GAP_BYTES`], stay as
 /// single-word blocks, which is exactly the previous per-word behaviour.
-pub fn plan_read_blocks(slots: &[AcqSlot], publish_stream: bool) -> Vec<ReadBlock> {
-    let mut order: Vec<usize> = (0..slots.len())
-        .filter(|&i| publish_stream || slots[i].needed_for_latest)
-        .collect();
+pub fn plan_read_blocks(slots: &[AcqSlot], select: impl Fn(&AcqSlot) -> bool) -> Vec<ReadBlock> {
+    let mut order: Vec<usize> = (0..slots.len()).filter(|&i| select(&slots[i])).collect();
     order.sort_by_key(|&i| slots[i].address);
 
     let mut blocks: Vec<ReadBlock> = Vec::new();
@@ -586,11 +617,83 @@ pub fn plan_read_blocks(slots: &[AcqSlot], publish_stream: bool) -> Vec<ReadBloc
     blocks
 }
 
+/// Probe transfer cost of a read plan.
+pub fn plan_cost(blocks: &[ReadBlock]) -> PlanCost {
+    PlanCost {
+        transfers: blocks.len(),
+        words: blocks.iter().map(|block| block.words).sum(),
+        peripheral: blocks
+            .iter()
+            .filter(|block| !block_mergeable(block.start))
+            .count(),
+    }
+}
+
+/// Read `blocks` into `slot_values`; returns the elapsed time in ms.
+fn timed_read(
+    core: &mut Core<'static>,
+    slots: &[AcqSlot],
+    slot_values: &mut [[u8; 4]],
+    blocks: &[ReadBlock],
+) -> Result<f64, String> {
+    let started = Instant::now();
+    let mut buf: Vec<u32> = Vec::new();
+    for block in blocks {
+        if block.words > 1 {
+            buf.clear();
+            buf.resize(block.words, 0);
+            if core.read_32(block.start, &mut buf).is_ok() {
+                for &(slot_index, word) in &block.members {
+                    slot_values[slot_index] = buf[word].to_le_bytes();
+                }
+                continue;
+            }
+            // Block read failed: fall back to the original per-word reads so
+            // the error (if any) is reported for a concrete address.
+        }
+        for &(slot_index, _) in &block.members {
+            let address = slots[slot_index].address;
+            match core.read_word_32(address) {
+                Ok(v) => slot_values[slot_index] = v.to_le_bytes(),
+                Err(e) => return Err(format!("读取 {address:#010x} 失败: {e}")),
+            }
+        }
+    }
+    Ok(started.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Assemble one variable's little-endian bytes from its 32-bit slots.
+fn assemble_value(mapping: &VarSlotMapping, slot_values: &[[u8; 4]]) -> [u8; 8] {
+    let mut val = [0u8; 8];
+    let mut pos: usize = 0;
+    let size = (mapping.size as usize).min(8);
+    for (i, &slot_index) in mapping.slot_indices.iter().enumerate() {
+        let sv = &slot_values[slot_index];
+        let start = if i == 0 {
+            mapping.byte_offset.min(3)
+        } else {
+            0
+        };
+        let copy_len = (4 - start).min(size - pos);
+        val[pos..pos + copy_len].copy_from_slice(&sv[start..start + copy_len]);
+        pos += copy_len;
+        if pos >= size {
+            break;
+        }
+    }
+    val
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{AcqSlot, FirmwareImageKind, ReadBlock, plan_read_blocks};
+    use super::{
+        AcqSlot, FirmwareImageKind, ReadBlock, VarSlotMapping, assemble_value, plan_cost,
+        plan_read_blocks,
+    };
+    use crate::model::{LatestValue, PlanCost, RingBuffer};
+    use std::sync::Arc;
 
     fn slots(addrs: &[(u64, bool)]) -> Vec<AcqSlot> {
         addrs
@@ -598,6 +701,7 @@ mod tests {
             .map(|&(address, needed_for_latest)| AcqSlot {
                 address,
                 needed_for_latest,
+                needed_for_stream: !needed_for_latest,
             })
             .collect()
     }
@@ -610,7 +714,7 @@ mod tests {
             (0x2000_0004, true),
         ]);
         assert_eq!(
-            plan_read_blocks(&s, true),
+            plan_read_blocks(&s, |_| true),
             vec![ReadBlock {
                 start: 0x2000_0000,
                 words: 5,
@@ -623,11 +727,11 @@ mod tests {
     fn splits_when_gap_exceeds_limit() {
         // 0x2000_0004 end → 0x2000_0048 start: gap 68 bytes > 64
         let s = slots(&[(0x2000_0000, true), (0x2000_0048, true)]);
-        let blocks = plan_read_blocks(&s, true);
+        let blocks = plan_read_blocks(&s, |_| true);
         assert_eq!(blocks.len(), 2);
         // gap of exactly 64 bytes is still bridged
         let s = slots(&[(0x2000_0000, true), (0x2000_0044, true)]);
-        let blocks = plan_read_blocks(&s, true);
+        let blocks = plan_read_blocks(&s, |_| true);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].words, 18);
     }
@@ -639,7 +743,7 @@ mod tests {
             (0x4001_1004, true),
             (0x2000_0000, true),
         ]);
-        let blocks = plan_read_blocks(&s, true);
+        let blocks = plan_read_blocks(&s, |_| true);
         assert_eq!(blocks.len(), 3);
         assert!(blocks.iter().all(|b| b.words == 1));
     }
@@ -650,9 +754,10 @@ mod tests {
             .map(|i| AcqSlot {
                 address: 0x2000_0000 + 4 * i,
                 needed_for_latest: true,
+                needed_for_stream: false,
             })
             .collect();
-        let blocks = plan_read_blocks(&s, true);
+        let blocks = plan_read_blocks(&s, |_| true);
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].words, 256);
         assert_eq!(blocks[1].words, 44);
@@ -664,12 +769,75 @@ mod tests {
     fn latest_mode_reads_only_needed_slots() {
         let s = slots(&[(0x2000_0000, false), (0x2000_0004, true)]);
         assert_eq!(
-            plan_read_blocks(&s, false),
+            plan_read_blocks(&s, |slot| slot.needed_for_latest),
             vec![ReadBlock {
                 start: 0x2000_0004,
                 words: 1,
                 members: vec![(1, 0)],
             }]
+        );
+    }
+
+    #[test]
+    fn stream_and_table_slots_are_planned_separately() {
+        let s = vec![
+            AcqSlot {
+                address: 0x2000_0000,
+                needed_for_latest: false,
+                needed_for_stream: true,
+            },
+            AcqSlot {
+                address: 0x2000_0004,
+                needed_for_latest: true,
+                needed_for_stream: false,
+            },
+            AcqSlot {
+                address: 0x2000_0008,
+                needed_for_latest: true,
+                needed_for_stream: true,
+            },
+        ];
+        let stream = plan_read_blocks(&s, |slot| slot.needed_for_stream);
+        let table = plan_read_blocks(&s, |slot| slot.needed_for_latest && !slot.needed_for_stream);
+        assert_eq!(stream.len(), 1);
+        assert_eq!(stream[0].members, vec![(0, 0), (2, 2)]);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].members, vec![(1, 0)]);
+    }
+
+    #[test]
+    fn plan_cost_counts_transfers_words_and_peripherals() {
+        let s = slots(&[
+            (0x2000_0000, true),
+            (0x2000_0008, true),
+            (0x4001_1000, true),
+        ]);
+        let blocks = plan_read_blocks(&s, |_| true);
+        assert_eq!(
+            plan_cost(&blocks),
+            PlanCost {
+                transfers: 2,
+                words: 4,
+                peripheral: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn assembles_unaligned_values_across_slots() {
+        let mapping = VarSlotMapping {
+            slot_indices: vec![0, 1],
+            size: 4,
+            byte_offset: 2,
+            incoming: Arc::new(RingBuffer::with_capacity(1)),
+            latest: Arc::new(LatestValue::default()),
+            stream_enabled: true,
+            latest_enabled: false,
+        };
+        let values = [[0x10, 0x11, 0x12, 0x13], [0x20, 0x21, 0x22, 0x23]];
+        assert_eq!(
+            assemble_value(&mapping, &values),
+            [0x12, 0x13, 0x20, 0x21, 0, 0, 0, 0]
         );
     }
 

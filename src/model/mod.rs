@@ -1,8 +1,10 @@
+mod acq_stats;
 mod debug;
 mod register_io;
 mod ring_buffer;
 mod state;
 mod variable_pool;
+pub use acq_stats::*;
 pub use debug::*;
 pub use register_io::*;
 pub use ring_buffer::RingBuffer;

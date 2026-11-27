@@ -71,6 +71,7 @@ impl MemRW3App {
             session.running.clone(),
             session.config.delay_us.clone(),
             session.acq_cycle_count.clone(),
+            session.acq_monitor.clone(),
             repaint_ctx,
         );
 
@@ -420,12 +421,16 @@ impl MemRW3App {
                     slots.push(AcqSlot {
                         address: addr,
                         needed_for_latest: var.latest_readers > 0,
+                        needed_for_stream: var.stream_readers > 0,
                     });
                     slot_map.insert(addr, index);
                     index
                 };
                 if var.latest_readers > 0 {
                     slots[slot_index].needed_for_latest = true;
+                }
+                if var.stream_readers > 0 {
+                    slots[slot_index].needed_for_stream = true;
                 }
                 slot_indices.push(slot_index);
             }
@@ -893,6 +898,13 @@ impl eframe::App for MemRW3App {
             self.session.hz_last_cycles = cycles;
             self.session.hz_last_time = Instant::now();
         }
+        let latest_poll_hz = self
+            .plugins
+            .iter()
+            .filter_map(|plugin| plugin.latest_refresh_hz())
+            .max()
+            .unwrap_or(crate::model::DEFAULT_LATEST_POLL_HZ);
+        self.session.acq_monitor.set_latest_poll_hz(latest_poll_hz);
 
         let mut frame_data = std::mem::take(&mut self.frame_data);
         frame_data.retain(|id, samples| {

@@ -20,9 +20,9 @@ use probe_rs_debug::{
 
 use crate::dwarf::extract::SourceLineRecord;
 use crate::model::{
-    BreakpointSpec, BreakpointView, DebugCommand, DebugSnapshot, DebugStartMode, InstructionView,
-    RegisterReadRequest, RegisterView, RingBuffer, SourceLocationView, StackFrameView,
-    StackMemoryWord, StepExecutionMethod, StepKind, TargetState, VariableView,
+    AcqMonitor, BreakpointSpec, BreakpointView, DebugCommand, DebugSnapshot, DebugStartMode,
+    InstructionView, RegisterReadRequest, RegisterView, RingBuffer, SourceLocationView,
+    StackFrameView, StackMemoryWord, StepExecutionMethod, StepKind, TargetState, VariableView,
 };
 
 use super::{AcqSlot, ProbeSession, VarSlotMapping};
@@ -133,6 +133,7 @@ impl ProbeWorkerHandle {
         running: Arc<AtomicBool>,
         delay_us: Arc<AtomicU64>,
         cycle_count: Arc<AtomicU64>,
+        monitor: Arc<AcqMonitor>,
         repaint_ctx: egui::Context,
     ) -> Self {
         let (command_sender, command_receiver) = std::sync::mpsc::channel();
@@ -150,6 +151,7 @@ impl ProbeWorkerHandle {
                     event_sender,
                     repaint_ctx,
                     step_interrupt: worker_interrupt,
+                    monitor,
                 },
             )
             .run();
@@ -210,10 +212,13 @@ struct ProbeWorkerIo {
     event_sender: Sender<ProbeEvent>,
     repaint_ctx: egui::Context,
     step_interrupt: Arc<AtomicU8>,
+    monitor: Arc<AcqMonitor>,
 }
 
 struct ProbeWorker {
     probe: ProbeSession,
+    /// Streaming state of the previous loop turn; pauses reset statistics.
+    was_streaming: bool,
     acquisition_requested: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     delay_us: Arc<AtomicU64>,
@@ -267,9 +272,11 @@ impl ProbeWorker {
             event_sender,
             repaint_ctx,
             step_interrupt,
+            monitor,
         } = io;
         Self {
-            probe: ProbeSession::default(),
+            probe: ProbeSession::with_monitor(monitor),
+            was_streaming: false,
             acquisition_requested,
             running,
             delay_us,
@@ -341,6 +348,11 @@ impl ProbeWorker {
                     TargetState::Running | TargetState::Sleeping | TargetState::Unknown
                 );
             let slots_empty = self.probe.slots.is_empty();
+            let streaming = acquisition_running && !slots_empty;
+            if self.was_streaming && !streaming {
+                self.probe.pause_statistics();
+            }
+            self.was_streaming = streaming;
             let acquisition_result = if acquisition_running && !slots_empty {
                 Some(self.probe.acquire_from_slots())
             } else if self.target_state.is_halted()
@@ -3189,6 +3201,7 @@ mod tests {
                 event_sender,
                 repaint_ctx: eframe::egui::Context::default(),
                 step_interrupt: Arc::new(AtomicU8::new(STEP_INTERRUPT_NONE)),
+                monitor: Arc::new(crate::model::AcqMonitor::default()),
             },
         );
         worker.handle_command(ProbeCommand::Connect {

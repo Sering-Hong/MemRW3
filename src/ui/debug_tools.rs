@@ -80,6 +80,7 @@ pub struct IntervalStats {
     pub min: f64,     // 最小值，沿用变量单位
     pub max: f64,     // 最大值，沿用变量单位
     pub mean: f64,    // 均值，沿用变量单位
+    pub rms: f64,     // 均方根，沿用变量单位
 }
 impl IntervalStats {
     pub fn calculate(points: impl Iterator<Item = (f64, f64)>, a: f64, b: f64) -> Self {
@@ -88,11 +89,13 @@ impl IntervalStats {
             return result;
         }
         let (a, b) = (a.min(b), a.max(b));
+        let mut sum_sq = 0.0;
         for (time, value) in points {
             if !time.is_finite() || !value.is_finite() || time < a || time > b {
                 continue;
             }
             result.count += 1;
+            sum_sq += value * value;
             if result.count == 1 {
                 result.min = value;
                 result.max = value;
@@ -103,6 +106,9 @@ impl IntervalStats {
                 let weight = 1.0 / result.count as f64;
                 result.mean = result.mean * (1.0 - weight) + value * weight;
             }
+        }
+        if result.count > 0 {
+            result.rms = (sum_sq / result.count as f64).sqrt();
         }
         result
     }
@@ -269,6 +275,7 @@ mod tests {
         assert_eq!(stats.min, -2.0);
         assert_eq!(stats.max, 8.0);
         assert_eq!(stats.mean, 3.0);
+        assert!((stats.rms - 34.0_f64.sqrt()).abs() < 1e-12);
         assert_eq!(
             IntervalStats::calculate(std::iter::empty(), 0.0, 1.0).count,
             0

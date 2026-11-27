@@ -490,13 +490,56 @@ fn sampling_status(ui: &mut Ui, app: &MemRW3App) {
             .color(colors.text_muted),
     );
     ui.separator();
-    ui.label(
-        RichText::new(format!("Hz: {:.1}", app.session.sampling_hz))
-            .size(13.0)
-            .color(colors.accent_hover),
-    );
+    health_status(ui, app);
     ui.separator();
     acquisition_status(ui, app.session.is_running(), colors);
+}
+
+/// Sampling-rate summary; hover for details, click to pin the detail window.
+fn health_status(ui: &mut Ui, app: &MemRW3App) {
+    use crate::ui::acq_health;
+    let colors = theme::palette(ui);
+    let running = app.session.is_running();
+    let snapshot = app.session.acq_monitor.snapshot();
+    let level = acq_health::health_level(&snapshot, running);
+    let text = acq_health::summary_text(app.session.sampling_hz, &snapshot, running);
+    let mut label = RichText::new(text)
+        .size(13.0)
+        .color(acq_health::level_color(level, colors));
+    if level == acq_health::HealthLevel::Warn {
+        label = label.strong();
+    }
+    let open_id = egui::Id::new("acq_health_window_open");
+    let response = ui
+        .add(egui::Label::new(label).sense(egui::Sense::click()))
+        .on_hover_ui(|ui| {
+            ui.set_max_width(420.0);
+            acq_health::health_details(ui, &snapshot, running);
+            ui.label(
+                RichText::new("单击固定显示")
+                    .size(11.0)
+                    .color(colors.text_muted),
+            );
+        });
+    let ctx = ui.ctx().clone();
+    if response.clicked() {
+        ctx.data_mut(|data| {
+            let open = data.get_temp_mut_or_default::<bool>(open_id);
+            *open = !*open;
+        });
+    }
+    let mut open = ctx.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
+    if open {
+        egui::Window::new("采集状态")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(true)
+            .default_width(440.0)
+            .show(&ctx, |ui| {
+                acq_health::health_details(ui, &snapshot, running);
+            });
+        ctx.data_mut(|data| data.insert_temp(open_id, open));
+    }
 }
 
 fn acquisition_status(ui: &mut Ui, running: bool, colors: theme::Palette) -> egui::Response {

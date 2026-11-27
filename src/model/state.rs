@@ -1,4 +1,4 @@
-use super::VariablePool;
+use super::{AcqMonitor, VariablePool};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -10,6 +10,8 @@ pub struct AppSession {
     pub sampling_hz: f64,
     pub acq_cycle_count: Arc<AtomicU64>,
     pub slot_count: Arc<AtomicU64>,
+    /// Acquisition health shared with the probe worker.
+    pub acq_monitor: Arc<AcqMonitor>,
     pub hz_last_cycles: u64,
     pub hz_last_time: Instant,
     pub all_chips: Vec<String>,
@@ -43,6 +45,7 @@ impl Default for AppSession {
             sampling_hz: 0.0,
             acq_cycle_count: Arc::new(AtomicU64::new(0)),
             slot_count: Arc::new(AtomicU64::new(0)),
+            acq_monitor: Arc::new(AcqMonitor::default()),
             hz_last_cycles: 0,
             hz_last_time: Instant::now(),
             all_chips: Vec::new(),

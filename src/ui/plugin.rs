@@ -136,6 +136,12 @@ pub trait MemRWPlugin {
 
     fn reset_data(&mut self) {}
 
+    /// Highest refresh rate requested by this plugin's latest-value readers, Hz.
+    /// The acquisition polls table-only variables at the maximum over plugins.
+    fn latest_refresh_hz(&self) -> Option<u32> {
+        None
+    }
+
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction>;
 
     fn add_chart_variables(
