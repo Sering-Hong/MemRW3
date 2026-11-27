@@ -322,7 +322,8 @@ impl ProbeSession {
     }
 
     /// Two-phase acquisition:
-    /// 1. Read all 32-bit slots into the reusable `slot_values` array
+    /// 1. Read all 32-bit slots into the reusable `slot_values` array, merging
+    ///    nearby RAM slots into block reads (see [`plan_read_blocks`])
     /// 2. Assemble per-variable values from slots → push to the ring buffer
     pub fn acquire_from_slots(&mut self) -> Result<(), String> {
         self.acquire_from_slots_mode(true)
@@ -344,18 +345,32 @@ impl ProbeSession {
         }
 
         let core = self.cached_core.as_mut().expect("core was initialized");
+        let blocks = plan_read_blocks(&self.slots, publish_stream);
         let read_result: Result<(), String> = (|| {
             self.slot_values.resize(self.slots.len(), [0; 4]);
-            for (index, slot) in self.slots.iter().enumerate() {
-                if !publish_stream && !slot.needed_for_latest {
-                    continue;
-                }
-                match core.read_word_32(slot.address) {
-                    Ok(v) => {
-                        self.slot_values[index] = v.to_le_bytes();
+            let mut buf: Vec<u32> = Vec::new();
+            for block in &blocks {
+                if block.words > 1 {
+                    buf.clear();
+                    buf.resize(block.words, 0);
+                    if core.read_32(block.start, &mut buf).is_ok() {
+                        for &(slot_index, word) in &block.members {
+                            self.slot_values[slot_index] = buf[word].to_le_bytes();
+                        }
+                        continue;
                     }
-                    Err(e) => {
-                        return Err(format!("读取 {:#010x} 失败: {e}", slot.address));
+                    // Block read failed: fall back to the original per-word reads so
+                    // the error (if any) is reported for a concrete address.
+                }
+                for &(slot_index, _) in &block.members {
+                    let address = self.slots[slot_index].address;
+                    match core.read_word_32(address) {
+                        Ok(v) => {
+                            self.slot_values[slot_index] = v.to_le_bytes();
+                        }
+                        Err(e) => {
+                            return Err(format!("读取 {address:#010x} 失败: {e}"));
+                        }
                     }
                 }
             }
@@ -511,11 +526,152 @@ impl ProbeSession {
     }
 }
 
+/// Only slots inside the Cortex-M code/SRAM regions (0x1000_0000..0x4000_0000) are
+/// merged. Peripheral and system space is never read speculatively, because reading
+/// a register in a gap can have side effects (e.g. clearing a UART status flag).
+const BLOCK_RAM_START: u64 = 0x1000_0000;
+const BLOCK_RAM_END: u64 = 0x4000_0000;
+/// Largest unrequested gap (bytes) bridged inside one block. Small enough never to
+/// cross holes between separate RAM banks (e.g. H7 DTCM → AXI SRAM).
+const BLOCK_MAX_GAP_BYTES: u64 = 64;
+/// Upper bound of one block read (words); keeps each transfer short.
+const BLOCK_MAX_WORDS: usize = 256;
+
+/// One contiguous 32-bit block read covering one or more acquisition slots.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReadBlock {
+    pub start: u64,
+    pub words: usize,
+    /// (slot index, word offset inside the block)
+    pub members: Vec<(usize, usize)>,
+}
+
+fn block_mergeable(address: u64) -> bool {
+    (BLOCK_RAM_START..BLOCK_RAM_END).contains(&address)
+}
+
+/// Group the slots needed in this cycle into block reads.
+///
+/// Slots outside RAM, or separated by more than [`BLOCK_MAX_GAP_BYTES`], stay as
+/// single-word blocks, which is exactly the previous per-word behaviour.
+pub fn plan_read_blocks(slots: &[AcqSlot], publish_stream: bool) -> Vec<ReadBlock> {
+    let mut order: Vec<usize> = (0..slots.len())
+        .filter(|&i| publish_stream || slots[i].needed_for_latest)
+        .collect();
+    order.sort_by_key(|&i| slots[i].address);
+
+    let mut blocks: Vec<ReadBlock> = Vec::new();
+    for index in order {
+        let address = slots[index].address;
+        if let Some(last) = blocks.last_mut() {
+            let end = last.start + 4 * last.words as u64;
+            let words_needed = ((address - last.start) / 4) as usize + 1;
+            if block_mergeable(last.start)
+                && block_mergeable(address)
+                && address >= end
+                && address - end <= BLOCK_MAX_GAP_BYTES
+                && words_needed <= BLOCK_MAX_WORDS
+            {
+                last.words = words_needed;
+                last.members.push((index, words_needed - 1));
+                continue;
+            }
+        }
+        blocks.push(ReadBlock {
+            start: address,
+            words: 1,
+            members: vec![(index, 0)],
+        });
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::FirmwareImageKind;
+    use super::{AcqSlot, FirmwareImageKind, ReadBlock, plan_read_blocks};
+
+    fn slots(addrs: &[(u64, bool)]) -> Vec<AcqSlot> {
+        addrs
+            .iter()
+            .map(|&(address, needed_for_latest)| AcqSlot {
+                address,
+                needed_for_latest,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn merges_nearby_ram_slots_in_address_order() {
+        let s = slots(&[
+            (0x2000_0010, true),
+            (0x2000_0000, true),
+            (0x2000_0004, true),
+        ]);
+        assert_eq!(
+            plan_read_blocks(&s, true),
+            vec![ReadBlock {
+                start: 0x2000_0000,
+                words: 5,
+                members: vec![(1, 0), (2, 1), (0, 4)],
+            }]
+        );
+    }
+
+    #[test]
+    fn splits_when_gap_exceeds_limit() {
+        // 0x2000_0004 end → 0x2000_0048 start: gap 68 bytes > 64
+        let s = slots(&[(0x2000_0000, true), (0x2000_0048, true)]);
+        let blocks = plan_read_blocks(&s, true);
+        assert_eq!(blocks.len(), 2);
+        // gap of exactly 64 bytes is still bridged
+        let s = slots(&[(0x2000_0000, true), (0x2000_0044, true)]);
+        let blocks = plan_read_blocks(&s, true);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].words, 18);
+    }
+
+    #[test]
+    fn never_merges_peripheral_addresses() {
+        let s = slots(&[
+            (0x4001_1000, true),
+            (0x4001_1004, true),
+            (0x2000_0000, true),
+        ]);
+        let blocks = plan_read_blocks(&s, true);
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks.iter().all(|b| b.words == 1));
+    }
+
+    #[test]
+    fn caps_block_length() {
+        let s: Vec<AcqSlot> = (0..300u64)
+            .map(|i| AcqSlot {
+                address: 0x2000_0000 + 4 * i,
+                needed_for_latest: true,
+            })
+            .collect();
+        let blocks = plan_read_blocks(&s, true);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].words, 256);
+        assert_eq!(blocks[1].words, 44);
+        let covered: usize = blocks.iter().map(|b| b.members.len()).sum();
+        assert_eq!(covered, 300);
+    }
+
+    #[test]
+    fn latest_mode_reads_only_needed_slots() {
+        let s = slots(&[(0x2000_0000, false), (0x2000_0004, true)]);
+        assert_eq!(
+            plan_read_blocks(&s, false),
+            vec![ReadBlock {
+                start: 0x2000_0004,
+                words: 1,
+                members: vec![(1, 0)],
+            }]
+        );
+    }
 
     #[test]
     fn detects_supported_firmware_formats_case_insensitively() {
