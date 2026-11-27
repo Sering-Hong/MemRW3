@@ -18,8 +18,12 @@ class ProtocolTests(unittest.TestCase):
         result = m.dispatch({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2024-11-05"}})
         self.assertEqual(result["result"]["protocolVersion"], "2024-11-05")
         tools = m.dispatch({"id":2, "method":"tools/list"})["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"list_sessions", "get_status", "list_variables", "read_variables", "get_history", "get_write_permissions", "write_variable", "get_write_result", "pid_begin", "pid_snapshot", "pid_apply", "pid_accept", "pid_rollback", "pid_end"})
-        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools if t["name"] != "write_variable" and not t["name"].startswith("pid_")))
+        self.assertEqual({t["name"] for t in tools}, {"list_sessions", "get_status", "list_variables", "read_variables", "get_history", "get_write_permissions", "write_variable", "get_write_result", "get_ai_request", "post_ai_card", "pid_begin", "pid_snapshot", "pid_apply", "pid_accept", "pid_rollback", "pid_end"})
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools if t["name"] not in ("write_variable", "post_ai_card") and not t["name"].startswith("pid_")))
+        card = next(t for t in tools if t["name"] == "post_ai_card")
+        self.assertFalse(card["annotations"]["readOnlyHint"])
+        self.assertFalse(card["annotations"]["destructiveHint"])
+        self.assertEqual(card["inputSchema"]["required"], ["request_id", "summary"])
         self.assertFalse(next(t for t in tools if t["name"] == "write_variable")["annotations"]["readOnlyHint"])
 
     def test_notifications_have_no_response(self):
@@ -100,7 +104,7 @@ class TransportTests(unittest.TestCase):
         replies = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual(len(replies), 3)
         self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(replies[1]["result"]["tools"]), 14)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 16)
         self.assertTrue(replies[2]["result"]["isError"])
 
 if __name__ == "__main__":

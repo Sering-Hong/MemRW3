@@ -1,4 +1,5 @@
 pub mod acq_health;
+pub mod ai_panel;
 pub mod chart_plugin;
 mod control_bar;
 pub mod debug_plugin;

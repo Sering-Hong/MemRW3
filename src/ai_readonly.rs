@@ -435,6 +435,8 @@ fn serve(
                 "get_write_permissions",
                 "write_variable",
                 "get_write_result",
+                "get_ai_request",
+                "post_ai_card",
             ]
             .contains(&request.method.as_str())
             {

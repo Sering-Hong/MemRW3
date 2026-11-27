@@ -479,7 +479,7 @@ fn flash_button(ui: &mut Ui, app: &mut MemRW3App) {
     }
 }
 
-fn sampling_status(ui: &mut Ui, app: &MemRW3App) {
+fn sampling_status(ui: &mut Ui, app: &mut MemRW3App) {
     let colors = theme::palette(ui);
     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
     let pool_n = app.session.config.pool.iter().count();
@@ -496,39 +496,43 @@ fn sampling_status(ui: &mut Ui, app: &MemRW3App) {
 }
 
 /// Sampling-rate summary; hover for details, click to pin the detail window.
-fn health_status(ui: &mut Ui, app: &MemRW3App) {
+/// Always-visible acquisition status button; hover for details, click to pin.
+fn health_status(ui: &mut Ui, app: &mut MemRW3App) {
     use crate::ui::acq_health;
     let colors = theme::palette(ui);
     let running = app.session.is_running();
     let snapshot = app.session.acq_monitor.snapshot();
     let level = acq_health::health_level(&snapshot, running);
-    let text = acq_health::summary_text(app.session.sampling_hz, &snapshot, running);
-    let mut label = RichText::new(text)
-        .size(13.0)
-        .color(acq_health::level_color(level, colors));
-    if level == acq_health::HealthLevel::Warn {
-        label = label.strong();
-    }
+    let summary = if running {
+        acq_health::summary_text(app.session.sampling_hz, &snapshot, running)
+    } else {
+        "未采集".to_owned()
+    };
+    let color = acq_health::level_color(level, colors);
     let open_id = egui::Id::new("acq_health_window_open");
-    let response = ui
-        .add(egui::Label::new(label).sense(egui::Sense::click()))
-        .on_hover_ui(|ui| {
-            ui.set_max_width(420.0);
-            acq_health::health_details(ui, &snapshot, running);
-            ui.label(
-                RichText::new("单击固定显示")
-                    .size(11.0)
-                    .color(colors.text_muted),
-            );
-        });
     let ctx = ui.ctx().clone();
-    if response.clicked() {
-        ctx.data_mut(|data| {
-            let open = data.get_temp_mut_or_default::<bool>(open_id);
-            *open = !*open;
-        });
-    }
     let mut open = ctx.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
+    let button = egui::Button::selectable(
+        open,
+        RichText::new(format!("采集状态 · {summary}"))
+            .size(13.0)
+            .strong()
+            .color(color),
+    )
+    .stroke(egui::Stroke::new(1.0_f32, color.linear_multiply(0.6)));
+    let response = ui.add(button).on_hover_ui(|ui| {
+        ui.set_max_width(420.0);
+        acq_health::health_details(ui, &snapshot, running);
+        ui.label(
+            RichText::new("单击固定显示，可在窗口里请 AI 诊断")
+                .size(11.0)
+                .color(colors.text_muted),
+        );
+    });
+    if response.clicked() {
+        open = !open;
+    }
+    let mut diagnose = false;
     if open {
         egui::Window::new("采集状态")
             .open(&mut open)
@@ -537,8 +541,38 @@ fn health_status(ui: &mut Ui, app: &MemRW3App) {
             .default_width(440.0)
             .show(&ctx, |ui| {
                 acq_health::health_details(ui, &snapshot, running);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    let ready = running && snapshot.valid;
+                    if ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(
+                                RichText::new("AI 诊断").strong().color(colors.accent_hover),
+                            ),
+                        )
+                        .on_hover_text(
+                            "把采集统计和变量地址打包成请求，然后在 Claude 会话里说                             “分析 MemRW3 请求”。结论显示在“AI 助手”窗口。",
+                        )
+                        .on_disabled_hover_text("开始采集后可用")
+                        .clicked()
+                    {
+                        diagnose = true;
+                    }
+                });
             });
-        ctx.data_mut(|data| data.insert_temp(open_id, open));
+    }
+    ctx.data_mut(|data| data.insert_temp(open_id, open));
+    if diagnose {
+        let payload = acq_health::diagnosis_payload(
+            &snapshot,
+            &app.session.config.pool,
+            app.session.config.probe_speed_khz,
+        );
+        let title = format!("{:.0} Hz · {:.1} ms", snapshot.hz, snapshot.period_mean_ms);
+        app.ai_assist
+            .post_request(crate::ai_assist::AiRequestKind::Diagnosis, title, payload);
+        app.ai_window_open = true;
     }
 }
 

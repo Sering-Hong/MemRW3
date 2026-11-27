@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-fn parse_scalar(text: &str, kind: &ExtendType) -> Result<u64, String> {
+pub(crate) fn parse_scalar(text: &str, kind: &ExtendType) -> Result<u64, String> {
     let text = text.trim();
     macro_rules! signed {
         ($t:ty) => {{

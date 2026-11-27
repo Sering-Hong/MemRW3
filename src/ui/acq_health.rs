@@ -89,6 +89,53 @@ pub fn health_hints(snapshot: &AcqStatsSnapshot) -> Vec<String> {
     hints
 }
 
+/// Variables sent to the AI for diagnosis, at most.
+const AI_MAX_VARIABLES: usize = 200;
+
+/// Data package for an AI acquisition diagnosis.
+pub fn diagnosis_payload(
+    snapshot: &AcqStatsSnapshot,
+    pool: &crate::model::VariablePool,
+    probe_speed_khz: u32,
+) -> serde_json::Value {
+    use serde_json::json;
+    let plan = |p: crate::model::PlanCost| json!({"transfers": p.transfers, "words": p.words, "peripheral": p.peripheral});
+    let mut variables: Vec<_> = pool
+        .iter()
+        .filter(|var| var.active_readers > 0)
+        .map(|var| {
+            json!({
+                "variable": var.name,
+                "address": format!("0x{:08X}", var.address),
+                "size_bytes": var.size,
+                "curve": var.stream_readers > 0,
+                "table": var.latest_readers > 0,
+            })
+        })
+        .collect();
+    variables.sort_by(|x, y| x["address"].as_str().cmp(&y["address"].as_str()));
+    variables.truncate(AI_MAX_VARIABLES);
+    json!({
+        "stats": {
+            "curve_hz": snapshot.hz,
+            "period_ms": {"mean": snapshot.period_mean_ms, "p95": snapshot.period_p95_ms, "max": snapshot.period_max_ms},
+            "curve_read_ms_per_cycle": snapshot.stream_read_ms,
+            "table_read_ms_per_poll": snapshot.latest_read_ms,
+            "table_poll_hz": snapshot.latest_hz,
+            "table_target_hz": snapshot.latest_target_hz,
+            "table_load_fraction": snapshot.latest_load(),
+            "curve_plan": plan(snapshot.stream_plan),
+            "table_plan": plan(snapshot.latest_plan),
+            "read_errors": snapshot.errors,
+            "last_error": snapshot.last_error,
+        },
+        "probe_speed_khz": probe_speed_khz,
+        "local_hints": health_hints(snapshot),
+        "variables": variables,
+        "model_note": "采集规则：曲线变量每周期读，仅表格变量按表格最高刷新率轮询。            RAM(0x10000000~0x3FFFFFFF)中间隔≤64字节的地址合并为一段（每段最多256字），每段一次探针往返；            外设地址逐字读取。耗时约=段数×单次往返+字数×每字传输时间。",
+    })
+}
+
 pub fn level_color(level: HealthLevel, colors: theme::Palette) -> Color32 {
     match level {
         HealthLevel::Idle => colors.text_muted,
