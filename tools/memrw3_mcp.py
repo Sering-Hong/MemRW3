@@ -116,26 +116,6 @@ for definition in TOOLS:
 
 
 TOOLS.extend([
-    tool("get_ai_request", "取出用户在 MemRW3 中点“AI 分析”/“AI 诊断”生成的待分析请求（曲线区间数据、统计、阶跃指标、可调参数或采集统计）。用户说“分析 MemRW3 请求”时先调用它，分析后必须用 post_ai_card 回传。"),
-    tool("post_ai_card", "把分析结论作为卡片显示在 MemRW3 的“AI 助手”窗口。summary 一句话结论；findings 写现象、原因和依据数值；suggestions 是参数改动草案，只有用户在界面点“写入”才会提交，不要再调用 write_variable 代替用户。诊断请求不要给 suggestions。", {
-        "request_id": {"type":"integer","minimum":1,"description":"get_ai_request 返回的 request_id"},
-        "summary": {"type":"string","minLength":1,"maxLength":600},
-        "findings": {"type":"array","maxItems":12,"items":{"type":"string","minLength":1,"maxLength":600}},
-        "suggestions": {"type":"array","maxItems":8,"items":{"type":"object","properties":{
-            "variable":{"type":"string","description":"payload.parameters 中的完整变量名"},
-            "value":{"type":"string","description":"建议值，十进制文本"},
-            "reason":{"type":"string","description":"预期效果与风险"}},
-            "required":["variable","value","reason"],"additionalProperties":False}}},
-        ["request_id","summary"]),
-])
-for definition in TOOLS:
-    if definition["name"] == "post_ai_card":
-        definition["annotations"] = {"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False,"openWorldHint":False}
-    if definition["name"] == "get_ai_request":
-        definition["annotations"]["idempotentHint"] = False
-
-
-TOOLS.extend([
     tool("pid_begin", "建立通用单组PID调试会话并保存原始基线；不写MCU。三个增益默认可写，max_step属于本轮调参策略。", {
         "bindings":{"type":"object","properties":{role:{"type":"string"} for role in ("kp","ki","kd","target","feedback","output")},
                     "required":["kp","ki","kd","target","feedback","output"],"additionalProperties":False},
@@ -198,7 +178,7 @@ def dispatch(request):
         version = params.get("protocolVersion")
         reply["result"] = {"protocolVersion": version if isinstance(version, str) and version in PROTOCOLS else "2025-11-25",
                            "capabilities": {"tools": {}}, "serverInfo": {"name": "memrw3", "version": "2.2.0"},
-                           "instructions": "MemRW3 starts with read/write access to all loaded numeric variables; no GUI enable switch, allowlist or manual range authorization is needed. Write only for a user-requested parameter change after checking current variable identity and values. Supply an expected old value and unique request_key; poll get_write_result. Never retry uncertain writes automatically. When the user asks to analyze a MemRW3 request, call get_ai_request, analyze its payload, and answer with post_ai_card; suggestions there are drafts the user applies by clicking. For PID trials use pid_begin/snapshot/apply/accept/rollback/end. Change one gain per trial, respect max_step and observation time. A checkpoint is not proof of stability; never guess safety thresholds. No probe connection, halt, reset or flash tools."}
+                           "instructions": "MemRW3 starts with read/write access to all loaded numeric variables; no GUI enable switch, allowlist or manual range authorization is needed. Write only for a user-requested parameter change after checking current variable identity and values. Supply an expected old value and unique request_key; poll get_write_result. Never retry uncertain writes automatically. For PID trials use pid_begin/snapshot/apply/accept/rollback/end. Change one gain per trial, respect max_step and observation time. A checkpoint is not proof of stability; never guess safety thresholds. No probe connection, halt, reset or flash tools."}
     elif method == "ping":
         reply["result"] = {}
     elif method == "tools/list":

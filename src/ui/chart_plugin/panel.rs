@@ -111,8 +111,6 @@ pub struct ChartPluginState {
     step_cache: Option<super::step_metrics::StepMetrics>,
     dragging_cursor: Option<CursorHandle>,
     last_plot_frame: Option<egui::Rect>,
-    ai_requested: bool,
-    ai_request: Option<(String, serde_json::Value)>,
     export_pending: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     export_status: String,
     x_edit: String,
@@ -208,8 +206,6 @@ impl Default for ChartPluginState {
             step_cache: None,
             dragging_cursor: None,
             last_plot_frame: None,
-            ai_requested: false,
-            ai_request: None,
             export_pending: None,
             export_status: String::new(),
             x_edit: String::new(),
@@ -393,15 +389,7 @@ impl MemRWPlugin for ChartPluginState {
 
     fn render(&mut self, ui: &mut Ui, ctx: PluginRenderContext<'_>) -> Vec<PluginAction> {
         let mut actions = Vec::new();
-        let open_tree = chart_panel(ui, self, ctx.pool, ctx.running);
-        if let Some((title, payload)) = self.ai_request.take() {
-            actions.push(PluginAction::RequestAi {
-                kind: crate::ai_assist::AiRequestKind::Analysis,
-                title,
-                payload,
-            });
-        }
-        if open_tree {
+        if chart_panel(ui, self, ctx.pool, ctx.running) {
             actions.push(PluginAction::OpenVariableTree {
                 plugin_id: self.id().to_owned(),
                 viewport_id: ctx.viewport_id,
@@ -757,16 +745,6 @@ pub fn chart_panel(
         toggle_measurement(state);
     }
     history_tools(ui, state);
-    if std::mem::take(&mut state.ai_requested) {
-        refresh_measurements(state);
-        let title = format!(
-            "A/B 区间 {} – {}（{}）",
-            fmt_time(state.cursor_a.min(state.cursor_b)),
-            fmt_time(state.cursor_a.max(state.cursor_b)),
-            fmt_duration((state.cursor_b - state.cursor_a).abs())
-        );
-        state.ai_request = Some((title, analysis_payload(state, pool)));
-    }
 
     ui.vertical(|ui| {
         let dialog_is_open = state.show_line_dialog;
@@ -1184,7 +1162,6 @@ fn history_tools(ui: &mut Ui, state: &mut ChartPluginState) {
         }
     }
     ui.horizontal_wrapped(|ui| {
-        let colors = theme::palette(ui);
         let measure_text = RichText::new(if state.interval_enabled {
             "测量 A/B 开 (M)"
         } else {
@@ -1201,21 +1178,6 @@ fn history_tools(ui: &mut Ui, state: &mut ChartPluginState) {
             .clicked()
         {
             toggle_measurement(state);
-        }
-        if state.interval_enabled {
-            let ai =
-                egui::Button::new(RichText::new("AI 分析").color(colors.accent_hover).strong())
-                    .min_size(egui::vec2(0.0, 24.0));
-            if ui
-                .add(ai)
-                .on_hover_text(
-                    "把 A/B 区间内的曲线、统计和阶跃指标打包成请求，\
-                     然后在 Claude 会话里说“分析 MemRW3 请求”。结论显示在“AI 助手”窗口。",
-                )
-                .clicked()
-            {
-                state.ai_requested = true;
-            }
         }
         if state.interval_enabled {
             let mut changed = false;
@@ -1544,82 +1506,6 @@ fn toggle_measurement(state: &mut ChartPluginState) {
         place_cursors_in_view(state);
     }
     state.stats_updated = Instant::now() - std::time::Duration::from_secs(1);
-}
-
-/// Maximum curves and points per curve sent to the AI.
-const AI_MAX_CURVES: usize = 8;
-const AI_MAX_POINTS: usize = 150;
-const AI_MAX_PARAMETERS: usize = 80;
-
-/// Data package for an AI interval analysis.
-fn analysis_payload(state: &ChartPluginState, pool: &VariablePool) -> serde_json::Value {
-    use crate::ai_assist::{downsample, round_sig};
-    use serde_json::json;
-    let (a, b) = (
-        state.cursor_a.min(state.cursor_b),
-        state.cursor_a.max(state.cursor_b),
-    );
-    let curves: Vec<serde_json::Value> = state
-        .legends
-        .iter()
-        .filter(|legend| legend.visible)
-        .take(AI_MAX_CURVES)
-        .map(|legend| {
-            let points = downsample(&interval_points(&legend.data_history, a, b), AI_MAX_POINTS);
-            let stats = crate::ui::debug_tools::IntervalStats::calculate(
-                legend.data_history.iter().map(|p| (p.x, p.y)),
-                a,
-                b,
-            );
-            json!({
-                "curve": legend.curve_name,
-                "variable": legend.variable_path,
-                "comment": legend.comment,
-                "at_a": value_at(&legend.data_history, a),
-                "at_b": value_at(&legend.data_history, b),
-                "stats": {"count": stats.count, "min": stats.min, "max": stats.max,
-                          "mean": stats.mean, "rms": stats.rms},
-                "samples_ms_value": points.iter()
-                    .map(|(t, v)| [round_sig((t - a) * 1000.0, 5), round_sig(*v, 5)])
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    let step = state.step_cache.map(|m| {
-        json!({
-            "feedback": state.step_feedback.and_then(|i| state.legends.get(i)).map(|l| &l.curve_name),
-            "target": state.step_target.and_then(|i| state.legends.get(i)).map(|l| &l.curve_name),
-            "band": state.step_band,
-            "initial": m.initial, "final": m.final_value, "step": m.step,
-            "rise_time_ms": m.rise_time.map(|t| t * 1000.0),
-            "overshoot": m.overshoot, "overshoot_pct": m.overshoot_pct,
-            "settling_time_ms": m.settling_time.map(|t| t * 1000.0),
-            "steady_error": m.steady_error,
-        })
-    });
-    let parameters: Vec<serde_json::Value> = pool
-        .iter()
-        .filter(|var| var.latest_readers > 0)
-        .filter_map(|var| {
-            let (_, raw) = var.latest.load()?;
-            Some(json!({
-                "variable": var.name,
-                "type": var.ext_type,
-                "value": crate::ui::debug_tools::format_number(
-                    raw, &var.ext_type, crate::ui::debug_tools::NumberFormat::Decimal),
-            }))
-        })
-        .take(AI_MAX_PARAMETERS)
-        .collect();
-    json!({
-        "interval": {"a_s": a, "b_s": b, "duration_ms": (b - a) * 1000.0},
-        "time_note": "samples_ms_value 的时间为相对 A 的毫秒，主机采样时间，非 MCU 精确时间；每条最多 150 点均匀抽样。",
-        "curves": curves,
-        "step_metrics": step,
-        "step_note": "调节时间只看误差带，不含固件到位判定的速度/保持条件。",
-        "parameters": parameters,
-        "parameters_note": "表格中已采到值的变量；中文注释可用 list_variables 查询。建议只能针对这里列出的变量。",
-    })
 }
 
 fn cursors_in_view(state: &ChartPluginState) -> bool {

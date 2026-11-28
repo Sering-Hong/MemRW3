@@ -44,9 +44,6 @@ pub struct MemRW3App {
     ai_service: Option<crate::ai_readonly::ReadService>,
     ai_values: crate::ai_readonly::ReadState,
     ai_writes: crate::ai_write::WriteController,
-    /// Pending AI request and received result cards.
-    pub ai_assist: crate::ai_assist::AiAssist,
-    pub ai_window_open: bool,
 }
 
 impl MemRW3App {
@@ -111,8 +108,6 @@ impl MemRW3App {
             ai_service: None,
             ai_values: crate::ai_readonly::ReadState::default(),
             ai_writes: crate::ai_write::WriteController::default(),
-            ai_assist: crate::ai_assist::AiAssist::default(),
-            ai_window_open: false,
         }
     }
 
@@ -164,15 +159,12 @@ impl MemRW3App {
             "variable_count":self.session.config.pool.iter().count(),
         });
         let journal = &mut self.journal;
-        let assist = &mut self.ai_assist;
         let writes = &mut self.ai_writes;
         let next_id = &mut self.next_request_id;
         let worker = &self.probe_worker;
         service.process(|method, args, deadline| match method {
             "get_write_permissions" => Ok(writes.permissions(&self.session.config.pool)),
             "get_write_result" => writes.result(args),
-            "get_ai_request" => Ok(assist.take_for_ai()),
-            "post_ai_card" => assist.accept_card(args),
             "write_variable" => {
                 let id = *next_id;
                 *next_id = next_id.wrapping_add(1);
@@ -371,14 +363,6 @@ impl MemRW3App {
     }
 
     pub fn write_variable(&mut self, var_id: usize, value: u64) -> bool {
-        self.write_variable_from(var_id, value, "手工")
-    }
-
-    /// Manual-path write; `source` is recorded in the write journal.
-    pub fn write_variable_from(&mut self, var_id: usize, value: u64, source: &str) -> bool {
-        if self.is_flashing() {
-            return false;
-        }
         let var = match self.session.config.pool.get(var_id) {
             Some(v) => v,
             None => return false,
@@ -400,7 +384,7 @@ impl MemRW3App {
             ui::debug_tools::NumberFormat::Decimal,
         );
         let request_id = self.next_request_id();
-        self.journal.submitted(request_id, source, name, old, new);
+        self.journal.submitted(request_id, "手工", name, old, new);
         match self.probe_worker.send(ProbeCommand::WriteValue {
             request_id,
             address: addr,
@@ -550,14 +534,6 @@ impl MemRW3App {
                         }
                         rebuild_slots = true;
                     }
-                }
-                PluginAction::RequestAi {
-                    kind,
-                    title,
-                    payload,
-                } => {
-                    self.ai_assist.post_request(kind, title, payload);
-                    self.ai_window_open = true;
                 }
                 PluginAction::WriteVariable { var_id, value } => {
                     if self.is_flashing() {
@@ -982,7 +958,6 @@ impl eframe::App for MemRW3App {
         let interaction_enabled = !self.is_flashing();
 
         self.journal.show(ui.ctx());
-        ui::ai_panel::ai_window(ui.ctx(), self);
         let colors = ui::theme::palette(ui);
         ui.ctx().data_mut(|d| {
             d.insert_temp(
@@ -1098,14 +1073,6 @@ impl eframe::App for MemRW3App {
                     }
                     if ui.button("参数修改记录").clicked() {
                         self.journal.open = true;
-                    }
-                    let ai_label = if self.ai_assist.request.is_some() {
-                        "AI 助手（待分析）"
-                    } else {
-                        "AI 助手"
-                    };
-                    if ui.button(ai_label).clicked() {
-                        self.ai_window_open = !self.ai_window_open;
                     }
                 });
                 let dock_h = ui.available_height();

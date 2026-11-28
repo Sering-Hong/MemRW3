@@ -85,12 +85,6 @@ pub enum PluginAction {
     },
     ResetTimer,
     RebuildSlots,
-    /// Queue an AI analysis request (answered through the MCP channel).
-    RequestAi {
-        kind: crate::ai_assist::AiRequestKind,
-        title: String,
-        payload: serde_json::Value,
-    },
     Debug(DebugCommand),
     Toast {
         level: ToastLevel,
