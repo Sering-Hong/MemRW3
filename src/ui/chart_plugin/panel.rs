@@ -111,6 +111,7 @@ pub struct ChartPluginState {
     step_cache: Option<super::step_metrics::StepMetrics>,
     dragging_cursor: Option<CursorHandle>,
     last_plot_frame: Option<egui::Rect>,
+    capture: super::capture_ui::CaptureState,
     export_pending: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     export_status: String,
     x_edit: String,
@@ -206,6 +207,7 @@ impl Default for ChartPluginState {
             step_cache: None,
             dragging_cursor: None,
             last_plot_frame: None,
+            capture: super::capture_ui::CaptureState::default(),
             export_pending: None,
             export_status: String::new(),
             x_edit: String::new(),
@@ -277,6 +279,8 @@ struct SavedChartConfig {
     y_mode: Option<YAxisMode>,
     #[serde(default = "default_retain_all")]
     legend_open: bool,
+    #[serde(default)]
+    trigger: Option<super::capture_ui::SavedTrigger>,
 }
 
 #[derive(Deserialize)]
@@ -376,6 +380,7 @@ impl MemRWPlugin for ChartPluginState {
         }
         self.measure_cache.clear();
         self.step_cache = None;
+        self.capture.on_history_reset();
         self.stats_updated = Instant::now() - std::time::Duration::from_secs(1);
         self.auto_scroll = true;
         self.td_plot_bounds = None;
@@ -532,6 +537,7 @@ impl MemRWPlugin for ChartPluginState {
             legend_open: self.legend_open,
             show_sparse_points: self.show_sparse_points,
             sparse_point_threshold: self.sparse_point_threshold,
+            trigger: Some(self.capture.save(pool)),
         })
         .unwrap_or(serde_json::Value::Null)
     }
@@ -541,6 +547,7 @@ impl MemRWPlugin for ChartPluginState {
         payload: &serde_json::Value,
         pool: &mut VariablePool,
     ) -> Result<(), String> {
+        let mut trigger = None;
         let (legends, show_sparse_points, sparse_point_threshold) = match serde_json::from_value::<
             SavedChartPayload,
         >(payload.clone())
@@ -550,6 +557,7 @@ impl MemRWPlugin for ChartPluginState {
                 self.x_mode = config.x_mode.unwrap_or(XAxisMode::Auto);
                 self.y_mode = config.y_mode.unwrap_or(YAxisMode::Auto);
                 self.legend_open = config.legend_open;
+                trigger = config.trigger;
                 if let XAxisMode::Fixed(value) = self.x_mode {
                     self.x_edit = value.to_string();
                 }
@@ -605,6 +613,9 @@ impl MemRWPlugin for ChartPluginState {
             };
             self.legends.push(legend);
             pool.bind(var_id, true, VariableReadClass::Stream);
+        }
+        if let Some(saved) = trigger {
+            self.capture.load(saved, &self.legends, pool);
         }
         Ok(())
     }
@@ -715,6 +726,8 @@ fn update_chart_data(
         state.was_running = false;
     }
 
+    state.capture.tick(&state.legends, pool, running);
+
     if running && state.logging_active {
         if let Some(writer) = &mut state.log_writer {
             write_log_frame(
@@ -744,7 +757,17 @@ pub fn chart_panel(
     if toggle_key {
         toggle_measurement(state);
     }
+    let trigger_key = ui.ui_contains_pointer()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui
+            .ctx()
+            .input(|i| i.key_pressed(egui::Key::T) && i.modifiers.is_none());
+    if trigger_key {
+        state.capture.bar_open = true;
+        state.capture.toggle_arm(&state.legends);
+    }
     history_tools(ui, state);
+    super::capture_ui::capture_window(ui.ctx(), ui.id().with("capture_window"), &mut state.capture);
 
     ui.vertical(|ui| {
         let dialog_is_open = state.show_line_dialog;
@@ -777,6 +800,7 @@ pub fn chart_panel(
                     for legend in &mut state.legends {
                         legend.data_history.clear();
                     }
+                    state.capture.on_history_reset();
                     state.auto_scroll = true;
                     state.td_plot_bounds = None;
                     state.acq_hz = 0.0;
@@ -1179,6 +1203,31 @@ fn history_tools(ui: &mut Ui, state: &mut ChartPluginState) {
         {
             toggle_measurement(state);
         }
+        let trigger_text = if state.capture.armed {
+            "触发捕获 · 已布防 (T)"
+        } else {
+            "触发捕获 (T)"
+        };
+        let trigger =
+            egui::Button::selectable(state.capture.bar_open, RichText::new(trigger_text).strong())
+                .min_size(egui::vec2(0.0, 24.0));
+        if ui
+            .add(trigger)
+            .on_hover_text(
+                "像示波器一样：设条件后布防，满足条件时自动截取前后一段曲线并记下当时的表格参数。",
+            )
+            .clicked()
+        {
+            state.capture.bar_open = !state.capture.bar_open;
+        }
+        let list = egui::Button::selectable(
+            state.capture.window_open,
+            format!("捕获列表 ({})", state.capture.captures.len()),
+        )
+        .min_size(egui::vec2(0.0, 24.0));
+        if ui.add(list).on_hover_text("查看、对比、保存捕获").clicked() {
+            state.capture.window_open = !state.capture.window_open;
+        }
         if state.interval_enabled {
             let mut changed = false;
             ui.label("A(s)");
@@ -1257,6 +1306,9 @@ fn history_tools(ui: &mut Ui, state: &mut ChartPluginState) {
             ui.label(&state.export_status);
         }
     });
+    if state.capture.bar_open {
+        super::capture_ui::trigger_bar(ui, &mut state.capture, &state.legends);
+    }
     if state.interval_enabled {
         if state.stats_updated.elapsed().as_millis() >= 250 {
             refresh_measurements(state);
