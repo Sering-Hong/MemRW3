@@ -435,6 +435,7 @@ impl MemRW3App {
                 slot_indices.push(slot_index);
             }
             mappings.push(VarSlotMapping {
+                address: var.address,
                 slot_indices,
                 size: var.size,
                 byte_offset,
@@ -446,13 +447,28 @@ impl MemRW3App {
         }
 
         let slot_n = slots.len() as u64;
+        let rec_base = self.rec_header_address();
         if self
             .probe_worker
-            .send(ProbeCommand::ConfigureSlots { slots, mappings })
+            .send(ProbeCommand::ConfigureSlots {
+                slots,
+                mappings,
+                rec_base,
+            })
             .is_ok()
         {
             self.session.slot_count.store(slot_n, Ordering::Relaxed);
         }
+    }
+
+    /// Address of the firmware recorder header in the loaded ELF, if any.
+    fn rec_header_address(&self) -> Option<u64> {
+        let dwarf = &self.variable_tree.dwarf_state;
+        dwarf
+            .trace_exact(&[crate::probe::rec::REC_SYMBOL.to_owned()])
+            .into_iter()
+            .find_map(|id| dwarf.find_node_ref(id).map(|node| node.address))
+            .filter(|&address| address != 0)
     }
 
     pub fn unbind_variable(

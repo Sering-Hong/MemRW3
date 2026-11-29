@@ -1,3 +1,4 @@
+pub mod rec;
 mod session;
 mod worker;
 pub use session::*;

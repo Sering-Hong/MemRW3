@@ -51,6 +51,8 @@ pub enum ProbeCommand {
     ConfigureSlots {
         slots: Vec<AcqSlot>,
         mappings: Vec<VarSlotMapping>,
+        /// Address of the firmware recorder header, when the ELF has one.
+        rec_base: Option<u64>,
     },
     ResetTimer,
     WriteValue {
@@ -509,15 +511,16 @@ impl ProbeWorker {
                 self.publish_debug(None);
                 self.emit(ProbeEvent::FlashFinished(result));
             }
-            ProbeCommand::ConfigureSlots { slots, mappings } => {
-                self.probe.slots = slots;
-                self.probe
-                    .slot_values
-                    .resize(self.probe.slots.len(), [0; 4]);
-                self.probe.var_mappings = mappings;
+            ProbeCommand::ConfigureSlots {
+                slots,
+                mappings,
+                rec_base,
+            } => {
+                self.probe.configure_slots(slots, mappings, rec_base);
             }
             ProbeCommand::ResetTimer => {
                 self.probe.timer = Instant::now();
+                self.probe.rec.pause();
             }
             ProbeCommand::WriteValue {
                 request_id,

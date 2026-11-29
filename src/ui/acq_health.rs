@@ -1,6 +1,6 @@
 //! Acquisition health: toolbar summary, detail window and tuning hints.
 
-use crate::model::AcqStatsSnapshot;
+use crate::model::{AcqStatsSnapshot, RecState, RecStats};
 use crate::ui::theme;
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -30,11 +30,27 @@ pub fn health_level(snapshot: &AcqStatsSnapshot, running: bool) -> HealthLevel {
     if snapshot.jitter_ratio() > JITTER_WARN || snapshot.latest_load() > TABLE_LOAD_WARN {
         return HealthLevel::Warn;
     }
+    if let Some(rec) = &snapshot.rec {
+        if matches!(rec.state, RecState::Invalid(_)) || rec.lost_total > 0 {
+            return HealthLevel::Warn;
+        }
+    }
     HealthLevel::Good
+}
+
+/// Recorder actively feeding curves.
+fn rec_feeding(snapshot: &AcqStatsSnapshot) -> Option<&RecStats> {
+    snapshot
+        .rec
+        .as_ref()
+        .filter(|rec| rec.state == RecState::Active && !rec.matched.is_empty())
 }
 
 /// Toolbar text, e.g. "172 Hz · 5.8 ms".
 pub fn summary_text(hz: f64, snapshot: &AcqStatsSnapshot, running: bool) -> String {
+    if let Some(rec) = rec_feeding(snapshot).filter(|_| running && snapshot.valid) {
+        return format!("固件 {:.0} Hz · 轮询 {hz:.0} Hz", rec.frames_hz);
+    }
     if running && snapshot.valid && snapshot.period_mean_ms > 0.0 {
         format!("{hz:.0} Hz · {:.1} ms", snapshot.period_mean_ms)
     } else {
@@ -80,10 +96,50 @@ pub fn health_hints(snapshot: &AcqStatsSnapshot) -> Vec<String> {
             stream.transfers
         ));
     }
+    if let Some(rec) = &snapshot.rec {
+        hints.extend(rec_hints(rec));
+    }
     if snapshot.jitter_ratio() > JITTER_WARN {
         hints.push(format!(
             "周期抖动较大（P95 {:.1} ms，最大 {:.1} ms）。时间轴为主机时间，细节以固件统计为准",
             snapshot.period_p95_ms, snapshot.period_max_ms
+        ));
+    }
+    hints
+}
+
+fn rec_hints(rec: &RecStats) -> Vec<String> {
+    let mut hints = Vec::new();
+    match &rec.state {
+        RecState::Absent => {}
+        RecState::Invalid(reason) => hints.push(format!(
+            "ELF 中有固件记录，但目标上不可用：{reason}。曲线按主机轮询采集"
+        )),
+        RecState::Active => {
+            if rec.unmatched > 0 {
+                hints.push(format!(
+                    "固件记录有 {} 个通道没有对应曲线；把这些变量加入图表才会以 1 kHz 显示（按地址和宽度匹配）",
+                    rec.unmatched
+                ));
+            }
+            if rec.lost_total > 0 {
+                hints.push(format!(
+                    "固件记录累计丢帧 {}（积压峰值 {}/{} 帧）。减少表格刷新或曲线、加大固件缓冲",
+                    rec.lost_total, rec.backlog_peak, rec.capacity
+                ));
+            }
+            if rec.tick_gaps > 0 {
+                hints.push(format!(
+                    "固件 tick 间隔异常 {} 次：控制任务有超过 2 个周期没调用记录（不是丢帧）",
+                    rec.tick_gaps
+                ));
+            }
+        }
+    }
+    if rec.restarts > 0 {
+        hints.push(format!(
+            "检测到固件重启 {} 次，已重新读取头部",
+            rec.restarts
         ));
     }
     hints
@@ -150,6 +206,30 @@ pub fn health_details(ui: &mut Ui, snapshot: &AcqStatsSnapshot, running: bool) {
                 ),
             );
             row(ui, "读失败累计", snapshot.errors.to_string());
+            if let Some(rec) = &snapshot.rec {
+                let state = match &rec.state {
+                    RecState::Absent => "无".to_owned(),
+                    RecState::Invalid(_) => "不可用".to_owned(),
+                    RecState::Active => format!(
+                        "{:.0} Hz（标称 {} µs）· 接管 {} 条曲线 · 通道 {}",
+                        rec.frames_hz,
+                        rec.period_us,
+                        rec.matched.len(),
+                        rec.channels
+                    ),
+                };
+                row(ui, "固件记录", state);
+                if rec.state == RecState::Active {
+                    row(
+                        ui,
+                        "固件记录读取",
+                        format!(
+                            "{:.2} ms/周期 · 积压峰值 {}/{} 帧 · 丢帧 {}",
+                            rec.read_ms, rec.backlog_peak, rec.capacity, rec.lost_total
+                        ),
+                    );
+                }
+            }
         });
     if let Some(error) = &snapshot.last_error {
         ui.label(RichText::new(format!("最近错误：{error}")).color(colors.danger));
@@ -164,7 +244,9 @@ pub fn health_details(ui: &mut Ui, snapshot: &AcqStatsSnapshot, running: bool) {
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("曲线变量每周期读取；只在表格中的变量按表格刷新率轮询。")
+        RichText::new(
+            "曲线变量每周期读取；只在表格中的变量按表格刷新率轮询。固件记录接管的曲线用固件 tick 作时间轴。",
+        )
             .size(11.0)
             .color(colors.text_muted),
     );
@@ -231,6 +313,35 @@ mod tests {
         let mut snap = healthy();
         snap.period_p95_ms = 9.0;
         assert_eq!(health_hints(&snap).len(), 1);
+    }
+
+    #[test]
+    fn recorder_changes_summary_and_hints() {
+        let mut snap = healthy();
+        snap.rec = Some(RecStats {
+            state: RecState::Active,
+            channels: 4,
+            matched: vec![0x2000_0000, 0x2000_0004],
+            unmatched: 2,
+            period_us: 1000,
+            frames_hz: 999.6,
+            capacity: 256,
+            ..Default::default()
+        });
+        assert_eq!(
+            summary_text(170.0, &snap, true),
+            "固件 1000 Hz · 轮询 170 Hz"
+        );
+        assert_eq!(health_level(&snap, true), HealthLevel::Good);
+        assert_eq!(health_hints(&snap).len(), 1);
+        snap.rec.as_mut().unwrap().lost_total = 3;
+        assert_eq!(health_level(&snap, true), HealthLevel::Warn);
+        snap.rec = Some(RecStats {
+            state: RecState::Invalid("未初始化".into()),
+            ..Default::default()
+        });
+        assert_eq!(summary_text(170.0, &snap, true), "170 Hz · 5.8 ms");
+        assert!(health_hints(&snap)[0].contains("未初始化"));
     }
 
     #[test]

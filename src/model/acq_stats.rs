@@ -25,6 +25,33 @@ pub struct PlanCost {
     pub peripheral: usize, // 外设区逐字读取数
 }
 
+/// Firmware recorder statistics published to the acquisition-health UI.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecStats {
+    pub state: RecState,
+    pub channels: usize,   // 固件登记通道数
+    pub matched: Vec<u64>, // 已接管的曲线变量地址
+    pub unmatched: usize,  // 未匹配到曲线的通道数
+    pub period_us: u32,    // 固件标称周期 µs
+    pub frames_hz: f64,    // 实际收到帧率 Hz
+    pub lost_total: u64,   // 累计丢帧
+    pub restarts: u64,     // 检测到固件重启次数
+    pub read_ms: f64,      // 平均每周期读取 ms
+    pub backlog_peak: u32, // 窗口内最大积压帧
+    pub capacity: u32,     // 缓冲帧数
+    pub tick_gaps: u64,    // 相邻帧 tick 间隔异常次数
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RecState {
+    /// ELF has no recorder symbol.
+    #[default]
+    Absent,
+    /// Symbol found but the header is not usable yet.
+    Invalid(String),
+    Active,
+}
+
 /// One published statistics window.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AcqStatsSnapshot {
@@ -42,6 +69,7 @@ pub struct AcqStatsSnapshot {
     pub latest_plan: PlanCost,      // 表格读取规划
     pub errors: u64,                // 累计读失败次数
     pub last_error: Option<String>, // 最近一次读失败
+    pub rec: Option<RecStats>,      // 固件记录；None=ELF 无记录符号
 }
 
 impl AcqStatsSnapshot {
@@ -167,6 +195,7 @@ impl AcqStatsAccumulator {
             latest_plan: self.latest_plan,
             errors: self.errors,
             last_error: self.last_error.clone(),
+            rec: None,
         };
         sorted.clear();
         self.periods_ms = sorted;

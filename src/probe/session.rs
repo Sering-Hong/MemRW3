@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::rec::RecReader;
 use crate::model::{
     AcqMonitor, AcqStatsAccumulator, LatestValue, PlanCost, RegisterReadRequest, RingBuffer,
 };
@@ -45,6 +46,8 @@ pub struct AcqSlot {
 
 /// Maps one PooledVariable to its set of AcqSlots.
 pub struct VarSlotMapping {
+    /// Variable start address; used to match firmware recorder channels.
+    pub address: u64,
     pub slot_indices: Vec<usize>,
     pub size: u32,
     /// Byte offset of the variable's address within the first 32-bit slot.
@@ -80,6 +83,13 @@ pub struct ProbeSession {
     pub monitor: Arc<AcqMonitor>,
     stats: AcqStatsAccumulator,
     last_latest_poll: Option<Instant>,
+    /// Firmware recorder reader; covers matching curve variables.
+    pub rec: RecReader,
+    /// `needed_for_stream` as configured, before recorder coverage.
+    stream_configured: Vec<bool>,
+    /// Whether the slot plan currently excludes recorder-covered curves.
+    rec_coverage_on: bool,
+    rec_window_start: Instant,
 }
 
 impl Default for ProbeSession {
@@ -100,6 +110,10 @@ impl Default for ProbeSession {
             monitor: Arc::new(AcqMonitor::default()),
             stats: AcqStatsAccumulator::default(),
             last_latest_poll: None,
+            rec: RecReader::default(),
+            stream_configured: Vec::new(),
+            rec_coverage_on: false,
+            rec_window_start: Instant::now(),
         }
     }
 }
@@ -157,6 +171,7 @@ impl ProbeSession {
 
     pub fn connect(&mut self) -> bool {
         self.invalidate_core();
+        self.rec.invalidate();
         self.session = None;
         self.connected = false;
         self.last_error = None;
@@ -273,6 +288,7 @@ impl ProbeSession {
         let image_kind = FirmwareImageKind::from_path(path)?;
         self.last_error = None;
         self.invalidate_core();
+        self.rec.invalidate();
 
         let result: Result<(), String> = (|| {
             let session = self
@@ -327,6 +343,57 @@ impl ProbeSession {
         result
     }
 
+    /// Install a new read plan and the recorder header address (if the ELF has one).
+    pub fn configure_slots(
+        &mut self,
+        slots: Vec<AcqSlot>,
+        mappings: Vec<VarSlotMapping>,
+        rec_base: Option<u64>,
+    ) {
+        self.slots = slots;
+        self.slot_values.resize(self.slots.len(), [0; 4]);
+        self.var_mappings = mappings;
+        self.stream_configured = self
+            .slots
+            .iter()
+            .map(|slot| slot.needed_for_stream)
+            .collect();
+        self.rec_coverage_on = false;
+        self.rec.configure(rec_base);
+    }
+
+    /// Stop polling slots that are only needed by recorder-covered curves.
+    fn apply_rec_coverage(&mut self) {
+        let mappings: Vec<(u64, u32, bool)> = self
+            .var_mappings
+            .iter()
+            .map(|mapping| (mapping.address, mapping.size, mapping.stream_enabled))
+            .collect();
+        self.rec.assign(&mappings);
+        let mut polled = vec![false; self.slots.len()];
+        for (index, mapping) in self.var_mappings.iter().enumerate() {
+            if mapping.stream_enabled && !self.rec_covers(index) {
+                for &slot in &mapping.slot_indices {
+                    polled[slot] = true;
+                }
+            }
+        }
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let configured = self.stream_configured.get(index).copied().unwrap_or(false);
+            slot.needed_for_stream = configured && polled[index];
+        }
+        self.rec_coverage_on = self.rec.is_active();
+    }
+
+    fn rec_covers(&self, mapping: usize) -> bool {
+        self.rec
+            .assignments
+            .get(mapping)
+            .copied()
+            .flatten()
+            .is_some()
+    }
+
     /// Calculate the set of 32-bit aligned addresses covering [address, address+size).
     /// Size is capped at 8 (max ProbeSession::val capacity).
     pub fn slot_addresses(address: u64, size: u32) -> Vec<u64> {
@@ -365,14 +432,31 @@ impl ProbeSession {
             return Err(message);
         }
 
+        if publish_stream && self.rec.is_configured() {
+            let core = self.cached_core.as_mut().expect("core was initialized");
+            match self.rec.ensure_header(core, ts) {
+                Ok(true) => self.apply_rec_coverage(),
+                Ok(false) => {}
+                Err(message) => return Err(self.fail_cycle(message)),
+            }
+        }
+        if self.rec_coverage_on != self.rec.is_active() {
+            // Recorder lost (restart, reconnect): poll the curves again.
+            self.apply_rec_coverage();
+        }
+        let rec_on = publish_stream && self.rec.is_active();
+
         // Curves are read every cycle; table-only slots are polled at the table
-        // rate so a large table no longer slows the curves down.
-        let has_stream = publish_stream && self.slots.iter().any(|slot| slot.needed_for_stream);
+        // rate so a large table no longer slows the curves down. Curves covered
+        // by the firmware recorder are not polled at all.
+        let has_stream_poll =
+            publish_stream && self.slots.iter().any(|slot| slot.needed_for_stream);
+        let has_stream = has_stream_poll || rec_on;
         let latest_due = !has_stream
             || self.last_latest_poll.is_none_or(|last| {
                 started.saturating_duration_since(last) >= self.monitor.latest_poll_interval()
             });
-        let stream_blocks = if has_stream {
+        let stream_blocks = if has_stream_poll {
             plan_read_blocks(&self.slots, |slot| slot.needed_for_stream)
         } else {
             Vec::new()
@@ -412,8 +496,29 @@ impl ProbeSession {
             self.last_latest_poll = Some(started);
         }
 
-        for mapping in &self.var_mappings {
-            let push_stream = publish_stream && mapping.stream_enabled;
+        if rec_on {
+            let now = self.timer.elapsed().as_secs_f64();
+            let core = self.cached_core.as_mut().expect("core was initialized");
+            match self.rec.poll(core, now) {
+                Ok(outputs) => {
+                    for output in outputs {
+                        let mapping = &self.var_mappings[output.mapping];
+                        if mapping.latest_enabled {
+                            if let Some(&(_, last)) = output.samples.last() {
+                                mapping.latest.store(last);
+                            }
+                        }
+                        for sample in output.samples {
+                            mapping.incoming.push(sample);
+                        }
+                    }
+                }
+                Err(message) => return Err(self.fail_cycle(message)),
+            }
+        }
+
+        for (index, mapping) in self.var_mappings.iter().enumerate() {
+            let push_stream = publish_stream && mapping.stream_enabled && !self.rec_covers(index);
             // Its slots were read this cycle either as stream slots or in the poll.
             let store_latest = mapping.latest_enabled && (latest_due || push_stream);
             if !(push_stream || store_latest) {
@@ -435,7 +540,22 @@ impl ProbeSession {
                 latest_due.then(|| (latest_ms, plan_cost(&latest_blocks))),
             );
             let target_hz = self.monitor.latest_poll_hz();
-            if let Some(snapshot) = self.stats.take_if_due(Instant::now(), target_hz) {
+            let now = Instant::now();
+            if let Some(mut snapshot) = self.stats.take_if_due(now, target_hz) {
+                if self.rec.is_configured() {
+                    let window_s = now
+                        .saturating_duration_since(self.rec_window_start)
+                        .as_secs_f64();
+                    let matched = self
+                        .var_mappings
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| self.rec_covers(*index))
+                        .map(|(_, mapping)| mapping.address)
+                        .collect();
+                    snapshot.rec = Some(self.rec.take_stats(window_s, matched));
+                }
+                self.rec_window_start = now;
                 self.monitor.publish(snapshot);
             }
         }
@@ -443,7 +563,16 @@ impl ProbeSession {
     }
 
     /// Called when streaming pauses so the gap is not counted as a period.
+    /// Record a failed cycle and drop the cached core; returns the message.
+    fn fail_cycle(&mut self, message: String) -> String {
+        self.invalidate_core();
+        self.last_error = Some(message.clone());
+        self.stats.record_error(&message);
+        message
+    }
+
     pub fn pause_statistics(&mut self) {
+        self.rec.pause();
         self.stats.reset_timing();
         self.monitor.clear();
     }
@@ -826,6 +955,7 @@ mod tests {
     #[test]
     fn assembles_unaligned_values_across_slots() {
         let mapping = VarSlotMapping {
+            address: 0x2000_0002,
             slot_indices: vec![0, 1],
             size: 4,
             byte_offset: 2,
