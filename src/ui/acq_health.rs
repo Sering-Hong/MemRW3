@@ -1,6 +1,6 @@
 //! Acquisition health: toolbar summary, detail window and tuning hints.
 
-use crate::model::{AcqStatsSnapshot, RecState, RecStats};
+use crate::model::{AcqStatsSnapshot, HssStats, RecState, RecStats};
 use crate::ui::theme;
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -27,6 +27,15 @@ pub fn health_level(snapshot: &AcqStatsSnapshot, running: bool) -> HealthLevel {
     if snapshot.last_error.is_some() && snapshot.cycles == 0 {
         return HealthLevel::Error;
     }
+    if let Some(hss) = &snapshot.hss {
+        // Host loop jitter does not matter: HSS samples are probe-timed.
+        let bad = !hss.active || hss.lost_total > 0 || hss.backwards > 0;
+        return if bad || snapshot.latest_load() > TABLE_LOAD_WARN {
+            HealthLevel::Warn
+        } else {
+            HealthLevel::Good
+        };
+    }
     if snapshot.jitter_ratio() > JITTER_WARN || snapshot.latest_load() > TABLE_LOAD_WARN {
         return HealthLevel::Warn;
     }
@@ -48,6 +57,16 @@ fn rec_feeding(snapshot: &AcqStatsSnapshot) -> Option<&RecStats> {
 
 /// Toolbar text, e.g. "172 Hz · 5.8 ms".
 pub fn summary_text(hz: f64, snapshot: &AcqStatsSnapshot, running: bool) -> String {
+    if let Some(hss) = snapshot.hss.as_ref().filter(|_| running && snapshot.valid) {
+        return if hss.active {
+            format!(
+                "J-Link {:.0} Hz · 表格 {:.0} Hz",
+                hss.records_hz, snapshot.latest_hz
+            )
+        } else {
+            format!("{hz:.0} Hz · HSS 未启动")
+        };
+    }
     if let Some(rec) = rec_feeding(snapshot).filter(|_| running && snapshot.valid) {
         return format!("固件 {:.0} Hz · 轮询 {hz:.0} Hz", rec.frames_hz);
     }
@@ -82,6 +101,10 @@ pub fn health_hints(snapshot: &AcqStatsSnapshot) -> Vec<String> {
         }
         hints.push(hint);
     }
+    if let Some(hss) = &snapshot.hss {
+        hints.extend(hss_hints(hss));
+        return hints;
+    }
     let stream = snapshot.stream_plan;
     if stream.peripheral > 0 {
         hints.push(format!(
@@ -103,6 +126,35 @@ pub fn health_hints(snapshot: &AcqStatsSnapshot) -> Vec<String> {
         hints.push(format!(
             "周期抖动较大（P95 {:.1} ms，最大 {:.1} ms）。时间轴为主机时间，细节以固件统计为准",
             snapshot.period_p95_ms, snapshot.period_max_ms
+        ));
+    }
+    hints
+}
+
+fn hss_hints(hss: &HssStats) -> Vec<String> {
+    let mut hints = Vec::new();
+    if let Some(error) = &hss.error {
+        hints.push(error.clone());
+    }
+    if !hss.active {
+        return hints;
+    }
+    if hss.measured_period_us > f64::from(hss.period_us) * 1.2 {
+        hints.push(format!(
+            "探针实际采样间隔 {:.0} µs，慢于设置的 {} µs：已到这台 J-Link 的上限，可减少曲线或降低采样率",
+            hss.measured_period_us, hss.period_us
+        ));
+    }
+    if hss.lost_total > 0 {
+        hints.push(format!(
+            "HSS 时间戳出现 {} 次缺口，估算丢点 {}。降低采样率、减少曲线或表格刷新",
+            hss.gaps_total, hss.lost_total
+        ));
+    }
+    if hss.backwards > 0 {
+        hints.push(format!(
+            "HSS 时间戳倒退 {} 次：记录格式可能与解码不符，曲线不可信，请反馈",
+            hss.backwards
         ));
     }
     hints
@@ -206,6 +258,32 @@ pub fn health_details(ui: &mut Ui, snapshot: &AcqStatsSnapshot, running: bool) {
                 ),
             );
             row(ui, "读失败累计", snapshot.errors.to_string());
+            if let Some(hss) = &snapshot.hss {
+                let state = if hss.active {
+                    format!(
+                        "{:.0} Hz（设置 {} µs，实测间隔 {:.0} µs）· {} 条曲线",
+                        hss.records_hz, hss.period_us, hss.measured_period_us, hss.curves
+                    )
+                } else {
+                    "未启动，曲线按轮询采集".to_owned()
+                };
+                row(ui, "J-Link HSS", state);
+                if hss.active {
+                    row(
+                        ui,
+                        "HSS 规划",
+                        format!(
+                            "{} 块 · {} 字节/条（合并间隔 {} 字节）· {:.2} ms/次读取",
+                            hss.blocks, hss.record_bytes, hss.merge_gap, hss.read_ms
+                        ),
+                    );
+                    row(
+                        ui,
+                        "HSS 丢点",
+                        format!("缺口 {} 次 · 估算丢点 {}", hss.gaps_total, hss.lost_total),
+                    );
+                }
+            }
             if let Some(rec) = &snapshot.rec {
                 let state = match &rec.state {
                     RecState::Absent => "无".to_owned(),
@@ -342,6 +420,38 @@ mod tests {
         });
         assert_eq!(summary_text(170.0, &snap, true), "170 Hz · 5.8 ms");
         assert!(health_hints(&snap)[0].contains("未初始化"));
+    }
+
+    #[test]
+    fn hss_changes_summary_level_and_hints() {
+        let mut snap = healthy();
+        snap.period_p95_ms = 9.0; // host jitter is ignored in HSS mode
+        snap.hss = Some(HssStats {
+            active: true,
+            period_us: 1000,
+            measured_period_us: 1000.0,
+            records_hz: 999.8,
+            curves: 13,
+            ..Default::default()
+        });
+        assert_eq!(
+            summary_text(400.0, &snap, true),
+            "J-Link 1000 Hz · 表格 10 Hz"
+        );
+        assert_eq!(health_level(&snap, true), HealthLevel::Good);
+        assert!(health_hints(&snap).is_empty());
+        let hss = snap.hss.as_mut().unwrap();
+        hss.measured_period_us = 2000.0;
+        hss.lost_total = 5;
+        hss.gaps_total = 1;
+        assert_eq!(health_hints(&snap).len(), 2);
+        assert_eq!(health_level(&snap, true), HealthLevel::Warn);
+        snap.hss = Some(HssStats {
+            error: Some("HSS 未启动：该目标/探针不支持 HSS".into()),
+            ..Default::default()
+        });
+        assert_eq!(summary_text(300.0, &snap, true), "300 Hz · HSS 未启动");
+        assert!(health_hints(&snap)[0].contains("不支持"));
     }
 
     #[test]

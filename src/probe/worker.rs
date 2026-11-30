@@ -42,6 +42,8 @@ pub enum ProbeCommand {
         protocol: String,
         speed_khz: u32,
         selected_probe_id: Option<String>,
+        /// HSS sampling period, µs; used only by the J-Link high-speed protocol.
+        hss_period_us: u32,
     },
     Disconnect,
     Reset,
@@ -430,6 +432,7 @@ impl ProbeWorker {
                 protocol,
                 speed_khz,
                 selected_probe_id,
+                hss_period_us,
             } => {
                 self.step_interrupt
                     .store(STEP_INTERRUPT_NONE, Ordering::Release);
@@ -441,6 +444,7 @@ impl ProbeWorker {
                 self.probe.protocol = protocol;
                 self.probe.speed_khz = speed_khz;
                 self.probe.selected_probe_id = selected_probe_id;
+                self.probe.hss_period_us = hss_period_us;
                 let connected = self.probe.connect();
                 self.link_failures = 0;
                 self.last_link_check = Instant::now();
@@ -521,6 +525,7 @@ impl ProbeWorker {
             ProbeCommand::ResetTimer => {
                 self.probe.timer = Instant::now();
                 self.probe.rec.pause();
+                self.probe.stop_hss();
             }
             ProbeCommand::WriteValue {
                 request_id,
@@ -3212,6 +3217,7 @@ mod tests {
             protocol: string("probe_protocol"),
             speed_khz,
             selected_probe_id: config["selected_probe_id"].as_str().map(str::to_owned),
+            hss_period_us: crate::probe::hss::HSS_DEFAULT_PERIOD_US,
         });
         assert!(
             worker.probe.connected,

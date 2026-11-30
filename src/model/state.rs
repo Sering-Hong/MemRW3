@@ -21,6 +21,7 @@ pub struct AppSession {
     pub edit_chip: String,
     pub edit_protocol: String,
     pub edit_speed: u32,
+    pub edit_hss_period_us: u32,
     pub edit_id: Option<String>,
     pub timer_was_started: bool,
     pub config: Config,
@@ -55,6 +56,7 @@ impl Default for AppSession {
             edit_chip: String::new(),
             edit_protocol: String::new(),
             edit_speed: 10000,
+            edit_hss_period_us: crate::probe::hss::HSS_DEFAULT_PERIOD_US,
             edit_id: None,
             timer_was_started: false,
             config: Config::default(),
@@ -68,6 +70,8 @@ pub struct Config {
     pub probe_chip: String,
     pub probe_protocol: String,
     pub probe_speed_khz: u32,
+    /// J-Link 高速模式采样周期 µs。
+    pub probe_hss_period_us: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -77,6 +81,7 @@ impl Default for Config {
             probe_chip: "STM32F407VG".into(),
             probe_protocol: "SWD".into(),
             probe_speed_khz: 10000,
+            probe_hss_period_us: crate::probe::hss::HSS_DEFAULT_PERIOD_US,
         }
     }
 }

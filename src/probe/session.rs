@@ -1,12 +1,43 @@
-use probe_rs::{Core, MemoryInterface, Session};
+use probe_rs::{Core, Session};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::hss::{
+    HSS_DEFAULT_PERIOD_US, HSS_GAP_LADDER, HssCadence, HssClock, HssDecoder, HssPlan, HssVar,
+    PROTOCOL_JLINK_HSS, hss_start_error, member_value, plan_hss,
+};
+use super::jlink::{JLink, jlink_serial};
+use super::mem::TargetMem;
 use super::rec::RecReader;
 use crate::model::{
-    AcqMonitor, AcqStatsAccumulator, LatestValue, PlanCost, RegisterReadRequest, RingBuffer,
+    AcqMonitor, AcqStatsAccumulator, HssStats, LatestValue, PlanCost, RegisterReadRequest,
+    RingBuffer,
 };
+
+/// Shown when a debug-only function is used over the SEGGER DLL backend.
+pub const HSS_DEBUG_UNAVAILABLE: &str =
+    "J-Link 高速模式下不可用（断点/单步/调用栈/烧录/复位），请断开后把协议切回 SWD 或 JTAG 再连接";
+/// Delay before retrying a failed HSS start.
+const HSS_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+/// Minimum acquisition cycle while HSS feeds the curves.
+const HSS_MIN_CYCLE: std::time::Duration = std::time::Duration::from_millis(2);
+const HSS_READ_BUFFER: usize = 64 * 1024;
+/// Cortex-M CPUID register, read to check the J-Link link.
+const CPUID_ADDRESS: u64 = 0xE000_ED00;
+
+/// Running HSS stream and its statistics window.
+struct HssRun {
+    plan: HssPlan,
+    decoder: HssDecoder,
+    cadence: HssCadence,
+    clock: HssClock,
+    merge_gap: u64,
+    curves: usize,
+    window_records: u64,
+    window_read_ms: f64,
+    window_reads: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FirmwareImageKind {
@@ -90,6 +121,14 @@ pub struct ProbeSession {
     /// Whether the slot plan currently excludes recorder-covered curves.
     rec_coverage_on: bool,
     rec_window_start: Instant,
+    /// SEGGER DLL backend; `Some` only in J-Link high-speed mode.
+    jlink: Option<JLink>,
+    /// Requested HSS sampling period, µs.
+    pub hss_period_us: u32,
+    hss: Option<HssRun>,
+    hss_error: Option<String>,
+    hss_retry_at: Option<Instant>,
+    hss_buf: Vec<u8>,
 }
 
 impl Default for ProbeSession {
@@ -114,6 +153,12 @@ impl Default for ProbeSession {
             stream_configured: Vec::new(),
             rec_coverage_on: false,
             rec_window_start: Instant::now(),
+            jlink: None,
+            hss_period_us: HSS_DEFAULT_PERIOD_US,
+            hss: None,
+            hss_error: None,
+            hss_retry_at: None,
+            hss_buf: Vec::new(),
         }
     }
 }
@@ -130,6 +175,9 @@ impl ProbeSession {
     fn ensure_core(&mut self) -> Result<(), probe_rs::Error> {
         if self.cached_core.is_some() {
             return Ok(());
+        }
+        if self.jlink.is_some() {
+            return Err(probe_rs::Error::Other(HSS_DEBUG_UNAVAILABLE.to_owned()));
         }
 
         let session = self
@@ -173,8 +221,12 @@ impl ProbeSession {
         self.invalidate_core();
         self.rec.invalidate();
         self.session = None;
+        self.close_jlink();
         self.connected = false;
         self.last_error = None;
+        if self.protocol == PROTOCOL_JLINK_HSS {
+            return self.connect_jlink();
+        }
         let protocol = match self.protocol.as_str() {
             "SWD" => Some(probe_rs::probe::WireProtocol::Swd),
             "JTAG" => Some(probe_rs::probe::WireProtocol::Jtag),
@@ -266,7 +318,49 @@ impl ProbeSession {
     pub fn disconnect(&mut self) {
         self.invalidate_core();
         self.session = None;
+        self.close_jlink();
         self.connected = false;
+    }
+
+    fn connect_jlink(&mut self) -> bool {
+        let result = jlink_serial(self.selected_probe_id.as_deref())
+            .and_then(|serial| JLink::connect(serial, &self.chip_name, self.speed_khz));
+        match result {
+            Ok(link) => {
+                self.jlink = Some(link);
+                self.connected = true;
+                true
+            }
+            Err(error) => {
+                self.last_error = Some(format!("连接失败: {error}"));
+                false
+            }
+        }
+    }
+
+    fn close_jlink(&mut self) {
+        self.stop_hss();
+        self.hss_error = None;
+        self.hss_retry_at = None;
+        self.jlink = None;
+    }
+
+    /// Stop the HSS stream; it restarts with a fresh time base on the next cycle.
+    pub fn stop_hss(&mut self) {
+        if let Some(link) = self.jlink.as_mut() {
+            link.hss_stop();
+        }
+        self.hss = None;
+    }
+
+    /// Target memory through whichever backend is connected.
+    fn mem(&mut self) -> Result<&mut dyn TargetMem, String> {
+        if self.jlink.is_some() {
+            return Ok(self.jlink.as_mut().expect("checked above"));
+        }
+        self.core_mut()
+            .map(|core| core as &mut dyn TargetMem)
+            .map_err(|error| format!("获取核心失败: {error}"))
     }
 
     pub fn reset_target_result(&mut self) -> Result<(), probe_rs::Error> {
@@ -285,6 +379,9 @@ impl ProbeSession {
             return Err("请先连接目标设备".to_owned());
         }
 
+        if self.jlink.is_some() {
+            return Err(HSS_DEBUG_UNAVAILABLE.to_owned());
+        }
         let image_kind = FirmwareImageKind::from_path(path)?;
         self.last_error = None;
         self.invalidate_core();
@@ -360,6 +457,9 @@ impl ProbeSession {
             .collect();
         self.rec_coverage_on = false;
         self.rec.configure(rec_base);
+        // The curve set changed: replan HSS on the next cycle.
+        self.stop_hss();
+        self.hss_retry_at = None;
     }
 
     /// Stop polling slots that are only needed by recorder-covered curves.
@@ -423,6 +523,9 @@ impl ProbeSession {
     fn acquire_from_slots_mode(&mut self, publish_stream: bool) -> Result<(), String> {
         if !self.connected || self.slots.is_empty() {
             return Ok(());
+        }
+        if self.jlink.is_some() {
+            return self.acquire_jlink(publish_stream);
         }
         let started = Instant::now();
         let ts = self.timer.elapsed().as_secs_f64();
@@ -562,6 +665,289 @@ impl ProbeSession {
         Ok(())
     }
 
+    /// J-Link high-speed mode: curves come from HSS (probe-timed samples), the
+    /// table is polled with `ReadMemEx`. Without HSS the curves fall back to polling.
+    fn acquire_jlink(&mut self, publish_stream: bool) -> Result<(), String> {
+        let started = Instant::now();
+        let hss_on = publish_stream && self.ensure_hss(started);
+        let mut hss_ms = 0.0;
+        if hss_on {
+            match self.poll_hss() {
+                Ok(ms) => hss_ms = ms,
+                Err(message) => {
+                    self.stop_hss();
+                    self.hss_error = Some(message.clone());
+                    self.hss_retry_at = Some(started + HSS_RETRY);
+                    self.last_error = Some(message.clone());
+                    self.stats.record_error(&message);
+                    return Err(message);
+                }
+            }
+        }
+
+        let poll_stream = publish_stream && !hss_on;
+        let has_stream_poll = poll_stream && self.slots.iter().any(|slot| slot.needed_for_stream);
+        let has_stream = has_stream_poll || hss_on;
+        let latest_due = !has_stream
+            || self.last_latest_poll.is_none_or(|last| {
+                started.saturating_duration_since(last) >= self.monitor.latest_poll_interval()
+            });
+        let stream_blocks = if has_stream_poll {
+            plan_read_blocks(&self.slots, |slot| slot.needed_for_stream)
+        } else {
+            Vec::new()
+        };
+        let latest_blocks = if !latest_due {
+            Vec::new()
+        } else if hss_on {
+            // HSS-covered curves get their table value from the stream.
+            let mut wanted = vec![false; self.slots.len()];
+            for mapping in &self.var_mappings {
+                if mapping.latest_enabled && !mapping.stream_enabled {
+                    for &slot in &mapping.slot_indices {
+                        wanted[slot] = true;
+                    }
+                }
+            }
+            plan_read_blocks_where(&self.slots, |index, _| wanted[index])
+        } else {
+            plan_read_blocks(&self.slots, |slot| {
+                if has_stream {
+                    slot.needed_for_latest && !slot.needed_for_stream
+                } else {
+                    publish_stream || slot.needed_for_latest
+                }
+            })
+        };
+
+        let link = self.jlink.as_mut().expect("J-Link mode");
+        self.slot_values.resize(self.slots.len(), [0; 4]);
+        let read = timed_read(link, &self.slots, &mut self.slot_values, &stream_blocks).and_then(
+            |stream_ms| {
+                timed_read(link, &self.slots, &mut self.slot_values, &latest_blocks)
+                    .map(|latest_ms| (stream_ms, latest_ms))
+            },
+        );
+        let (stream_ms, latest_ms) = match read {
+            Ok(times) => times,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                if publish_stream {
+                    self.stats.record_error(&message);
+                }
+                return Err(message);
+            }
+        };
+        if latest_due {
+            self.last_latest_poll = Some(started);
+        }
+        let ts = self.timer.elapsed().as_secs_f64();
+        for mapping in &self.var_mappings {
+            if hss_on && mapping.stream_enabled {
+                continue;
+            }
+            let push_stream = poll_stream && mapping.stream_enabled;
+            let store_latest = mapping.latest_enabled && (latest_due || push_stream);
+            if !(push_stream || store_latest) {
+                continue;
+            }
+            let val = assemble_value(mapping, &self.slot_values);
+            if push_stream {
+                mapping.incoming.push((ts, val));
+            }
+            if store_latest {
+                mapping.latest.store(val);
+            }
+        }
+
+        if publish_stream {
+            let stream = if hss_on {
+                Some((hss_ms, PlanCost::default()))
+            } else {
+                has_stream.then(|| (stream_ms, plan_cost(&stream_blocks)))
+            };
+            self.stats.record_cycle(
+                started,
+                stream,
+                latest_due.then(|| (latest_ms, plan_cost(&latest_blocks))),
+            );
+            let target_hz = self.monitor.latest_poll_hz();
+            let now = Instant::now();
+            if let Some(mut snapshot) = self.stats.take_if_due(now, target_hz) {
+                let window_s = now
+                    .saturating_duration_since(self.rec_window_start)
+                    .as_secs_f64();
+                snapshot.hss = Some(self.take_hss_stats(window_s));
+                self.rec_window_start = now;
+                self.monitor.publish(snapshot);
+            }
+        }
+        if hss_on {
+            // HSS buffers in the probe; no need to spin the USB link.
+            let spent = started.elapsed();
+            if spent < HSS_MIN_CYCLE {
+                std::thread::sleep(HSS_MIN_CYCLE - spent);
+            }
+        }
+        Ok(())
+    }
+
+    /// Start HSS for the current curves if it is not running; false = poll instead.
+    fn ensure_hss(&mut self, now: Instant) -> bool {
+        if self.hss.is_some() {
+            return true;
+        }
+        if self.hss_retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        let vars: Vec<HssVar> = self
+            .var_mappings
+            .iter()
+            .enumerate()
+            .filter(|(_, mapping)| mapping.stream_enabled && mapping.size > 0)
+            .map(|(index, mapping)| HssVar {
+                mapping: index,
+                address: mapping.address,
+                size: mapping.size,
+            })
+            .collect();
+        if vars.is_empty() {
+            return false;
+        }
+        let Some(link) = self.jlink.as_mut() else {
+            return false;
+        };
+        let mut error = String::new();
+        let mut tried_blocks = usize::MAX;
+        for gap in HSS_GAP_LADDER {
+            let plan = plan_hss(&vars, gap);
+            if plan.blocks.len() >= tried_blocks {
+                continue;
+            }
+            tried_blocks = plan.blocks.len();
+            match link.hss_start(&plan.blocks, self.hss_period_us) {
+                Ok(()) => {
+                    self.hss = Some(HssRun {
+                        decoder: HssDecoder::new(plan.record_len),
+                        plan,
+                        cadence: HssCadence::default(),
+                        clock: HssClock::default(),
+                        merge_gap: gap,
+                        curves: vars.len(),
+                        window_records: 0,
+                        window_read_ms: 0.0,
+                        window_reads: 0,
+                    });
+                    self.hss_error = None;
+                    self.hss_retry_at = None;
+                    return true;
+                }
+                Err(-3) => {
+                    error = format!(
+                        "{}（已合并到 {} 块）。减少曲线，或把常看的变量放进同一个结构体",
+                        hss_start_error(-3),
+                        tried_blocks
+                    );
+                }
+                Err(code) => {
+                    error = hss_start_error(code);
+                    break;
+                }
+            }
+        }
+        self.hss_error = Some(format!("HSS 未启动：{error}；曲线暂用轮询，3 s 后重试"));
+        self.hss_retry_at = Some(now + HSS_RETRY);
+        false
+    }
+
+    /// Drain the probe's HSS buffer into the curves; returns the time spent, ms.
+    fn poll_hss(&mut self) -> Result<f64, String> {
+        let started = Instant::now();
+        let (Some(link), Some(run)) = (self.jlink.as_mut(), self.hss.as_mut()) else {
+            return Ok(0.0);
+        };
+        self.hss_buf.resize(HSS_READ_BUFFER, 0);
+        let record_len = run.plan.record_len;
+        let mut stamps: Vec<u64> = Vec::new();
+        let mut records: Vec<u8> = Vec::new();
+        for _ in 0..16 {
+            let count = link.hss_read(&mut self.hss_buf)?;
+            if count == 0 {
+                break;
+            }
+            run.decoder.feed(&self.hss_buf[..count], |ts, record| {
+                stamps.push(ts);
+                records.extend_from_slice(record);
+            });
+            if count < self.hss_buf.len() {
+                break;
+            }
+        }
+        run.window_reads += 1;
+        let Some(&newest) = stamps.last() else {
+            run.window_read_ms += started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(started.elapsed().as_secs_f64() * 1000.0);
+        };
+        for &ts in &stamps {
+            run.cadence.observe(ts);
+        }
+        let now = self.timer.elapsed().as_secs_f64();
+        run.clock.observe(newest, now);
+        for (ts, record) in stamps.iter().zip(records.chunks_exact(record_len)) {
+            let t = run.clock.time_of(*ts).unwrap_or(now);
+            for member in &run.plan.members {
+                self.var_mappings[member.mapping]
+                    .incoming
+                    .push((t, member_value(record, member)));
+            }
+        }
+        if let Some(last) = records.chunks_exact(record_len).last() {
+            for member in &run.plan.members {
+                let mapping = &self.var_mappings[member.mapping];
+                if mapping.latest_enabled {
+                    mapping.latest.store(member_value(last, member));
+                }
+            }
+        }
+        run.window_records += stamps.len() as u64;
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        run.window_read_ms += ms;
+        Ok(ms)
+    }
+
+    fn take_hss_stats(&mut self, window_s: f64) -> HssStats {
+        let mut stats = HssStats {
+            period_us: self.hss_period_us,
+            error: self.hss_error.clone(),
+            ..Default::default()
+        };
+        if let Some(run) = self.hss.as_mut() {
+            stats.active = true;
+            stats.records_hz = if window_s > 0.0 {
+                run.window_records as f64 / window_s
+            } else {
+                0.0
+            };
+            stats.measured_period_us = run.cadence.period_us().unwrap_or(0) as f64;
+            stats.curves = run.curves;
+            stats.blocks = run.plan.blocks.len();
+            stats.record_bytes = run.plan.record_len;
+            stats.merge_gap = run.merge_gap;
+            stats.lost_total = run.cadence.lost;
+            stats.gaps_total = run.cadence.gaps;
+            stats.backwards = run.cadence.backwards;
+            stats.read_ms = if run.window_reads > 0 {
+                run.window_read_ms / run.window_reads as f64
+            } else {
+                0.0
+            };
+            run.window_records = 0;
+            run.window_read_ms = 0.0;
+            run.window_reads = 0;
+        }
+        stats
+    }
+
     /// Called when streaming pauses so the gap is not counted as a period.
     /// Record a failed cycle and drop the cached core; returns the message.
     fn fail_cycle(&mut self, message: String) -> String {
@@ -573,6 +959,7 @@ impl ProbeSession {
 
     pub fn pause_statistics(&mut self) {
         self.rec.pause();
+        self.stop_hss();
         self.stats.reset_timing();
         self.monitor.clear();
     }
@@ -581,6 +968,12 @@ impl ProbeSession {
     pub fn check_link(&mut self) -> Result<(), String> {
         if !self.connected {
             return Err("Probe 未连接".to_owned());
+        }
+        if let Some(link) = self.jlink.as_mut() {
+            return link
+                .read_scalar(CPUID_ADDRESS, 4)
+                .map(|_| ())
+                .map_err(|error| format!("J-Link 链路检测失败: {error}"));
         }
         self.core_mut()
             .map_err(|error| format!("获取核心失败: {error}"))?
@@ -595,14 +988,9 @@ impl ProbeSession {
         size: u32,
         value: u64,
     ) -> Result<(), probe_rs::Error> {
-        let core = self.core_mut()?;
-        match size {
-            1 => core.write_word_8(addr, value as u8),
-            2 => core.write_word_16(addr, value as u16),
-            4 => core.write_word_32(addr, value as u32),
-            8 => core.write_word_64(addr, value),
-            _ => Err(probe_rs::Error::Other(format!("不支持 {size} 字节写入"))),
-        }
+        self.mem()
+            .and_then(|mem| mem.write_scalar(addr, size, value))
+            .map_err(probe_rs::Error::Other)
     }
 
     pub fn guarded_ai_write(
@@ -617,9 +1005,9 @@ impl ProbeSession {
         {
             return WriteOutcome::rejected("target disconnected or write permission revoked");
         }
-        let core = match self.core_mut() {
-            Ok(core) => core,
-            Err(error) => return WriteOutcome::rejected(error.to_string()),
+        let mem = match self.mem() {
+            Ok(mem) => mem,
+            Err(error) => return WriteOutcome::rejected(error),
         };
         guarded_io(
             spec.size,
@@ -627,25 +1015,11 @@ impl ProbeSession {
             spec.value,
             &spec.gate,
             spec.expires_at,
-            |action| {
-                match action {
-                    Access::Read => match spec.size {
-                        1 => core.read_word_8(spec.address).map(u64::from),
-                        2 => core.read_word_16(spec.address).map(u64::from),
-                        4 => core.read_word_32(spec.address).map(u64::from),
-                        8 => core.read_word_64(spec.address),
-                        _ => unreachable!(),
-                    },
-                    Access::Write(value) => match spec.size {
-                        1 => core.write_word_8(spec.address, value as u8),
-                        2 => core.write_word_16(spec.address, value as u16),
-                        4 => core.write_word_32(spec.address, value as u32),
-                        8 => core.write_word_64(spec.address, value),
-                        _ => unreachable!(),
-                    }
-                    .map(|()| 0),
+            |action| match action {
+                Access::Read => mem.read_scalar(spec.address, spec.size),
+                Access::Write(value) => {
+                    mem.write_scalar(spec.address, spec.size, value).map(|()| 0)
                 }
-                .map_err(|error| error.to_string())
             },
         )
     }
@@ -656,10 +1030,9 @@ impl ProbeSession {
         &mut self,
         requests: &[RegisterReadRequest],
     ) -> Vec<(u64, Result<u64, String>)> {
-        let core = match self.core_mut() {
-            Ok(core) => core,
+        let mem = match self.mem() {
+            Ok(mem) => mem,
             Err(error) => {
-                let error = format!("获取核心失败: {error}");
                 return requests
                     .iter()
                     .map(|request| (request.id, Err(error.clone())))
@@ -671,10 +1044,7 @@ impl ProbeSession {
             .iter()
             .map(|request| {
                 let result = match request.size_bytes {
-                    1 => core.read_word_8(request.address).map(u64::from),
-                    2 => core.read_word_16(request.address).map(u64::from),
-                    4 => core.read_word_32(request.address).map(u64::from),
-                    8 => core.read_word_64(request.address),
+                    size @ (1 | 2 | 4 | 8) => mem.read_scalar(request.address, u32::from(size)),
                     size => {
                         return (request.id, Err(format!("不支持 {size} 字节寄存器读取")));
                     }
@@ -717,7 +1087,15 @@ fn block_mergeable(address: u64) -> bool {
 /// Slots outside RAM, or separated by more than [`BLOCK_MAX_GAP_BYTES`], stay as
 /// single-word blocks, which is exactly the previous per-word behaviour.
 pub fn plan_read_blocks(slots: &[AcqSlot], select: impl Fn(&AcqSlot) -> bool) -> Vec<ReadBlock> {
-    let mut order: Vec<usize> = (0..slots.len()).filter(|&i| select(&slots[i])).collect();
+    plan_read_blocks_where(slots, |_, slot| select(slot))
+}
+
+/// [`plan_read_blocks`] with the slot index available to the selector.
+pub fn plan_read_blocks_where(
+    slots: &[AcqSlot],
+    select: impl Fn(usize, &AcqSlot) -> bool,
+) -> Vec<ReadBlock> {
+    let mut order: Vec<usize> = (0..slots.len()).filter(|&i| select(i, &slots[i])).collect();
     order.sort_by_key(|&i| slots[i].address);
 
     let mut blocks: Vec<ReadBlock> = Vec::new();
@@ -760,7 +1138,7 @@ pub fn plan_cost(blocks: &[ReadBlock]) -> PlanCost {
 
 /// Read `blocks` into `slot_values`; returns the elapsed time in ms.
 fn timed_read(
-    core: &mut Core<'static>,
+    core: &mut dyn TargetMem,
     slots: &[AcqSlot],
     slot_values: &mut [[u8; 4]],
     blocks: &[ReadBlock],
@@ -771,7 +1149,7 @@ fn timed_read(
         if block.words > 1 {
             buf.clear();
             buf.resize(block.words, 0);
-            if core.read_32(block.start, &mut buf).is_ok() {
+            if core.read_words(block.start, &mut buf).is_ok() {
                 for &(slot_index, word) in &block.members {
                     slot_values[slot_index] = buf[word].to_le_bytes();
                 }
@@ -782,8 +1160,8 @@ fn timed_read(
         }
         for &(slot_index, _) in &block.members {
             let address = slots[slot_index].address;
-            match core.read_word_32(address) {
-                Ok(v) => slot_values[slot_index] = v.to_le_bytes(),
+            match core.read_scalar(address, 4) {
+                Ok(v) => slot_values[slot_index] = (v as u32).to_le_bytes(),
                 Err(e) => return Err(format!("读取 {address:#010x} 失败: {e}")),
             }
         }

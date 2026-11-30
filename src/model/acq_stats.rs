@@ -42,6 +42,24 @@ pub struct RecStats {
     pub tick_gaps: u64,    // 相邻帧 tick 间隔异常次数
 }
 
+/// J-Link HSS statistics; present only in J-Link high-speed mode.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HssStats {
+    pub active: bool,            // HSS 正在供给曲线
+    pub error: Option<String>,   // 未启动或中断原因
+    pub period_us: u32,          // 请求周期 µs
+    pub measured_period_us: f64, // 观测最小间隔 µs
+    pub records_hz: f64,         // 实际采样率 Hz
+    pub curves: usize,           // 覆盖曲线数
+    pub blocks: usize,           // 内存块数
+    pub record_bytes: usize,     // 每条记录字节
+    pub merge_gap: u64,          // 合并间隔 字节
+    pub lost_total: u64,         // 累计估算丢点
+    pub gaps_total: u64,         // 累计缺口次数
+    pub backwards: u64,          // 时间戳倒退次数
+    pub read_ms: f64,            // 平均每次读取 ms
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RecState {
     /// ELF has no recorder symbol.
@@ -70,6 +88,7 @@ pub struct AcqStatsSnapshot {
     pub errors: u64,                // 累计读失败次数
     pub last_error: Option<String>, // 最近一次读失败
     pub rec: Option<RecStats>,      // 固件记录；None=ELF 无记录符号
+    pub hss: Option<HssStats>,      // J-Link 高速模式；None=标准模式
 }
 
 impl AcqStatsSnapshot {
@@ -196,6 +215,7 @@ impl AcqStatsAccumulator {
             errors: self.errors,
             last_error: self.last_error.clone(),
             rec: None,
+            hss: None,
         };
         sorted.clear();
         self.periods_ms = sorted;

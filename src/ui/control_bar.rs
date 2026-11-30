@@ -1,4 +1,5 @@
 use crate::app::MemRW3App;
+use crate::probe::hss::{HSS_PERIOD_CHOICES_US, PROTOCOL_JLINK_HSS};
 use crate::ui::theme;
 use eframe::egui::{self, RichText, Ui};
 use std::sync::atomic::Ordering;
@@ -88,6 +89,7 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
         app.session.edit_chip = app.session.config.probe_chip.clone();
         app.session.edit_protocol = app.session.config.probe_protocol.clone();
         app.session.edit_speed = app.session.config.probe_speed_khz;
+        app.session.edit_hss_period_us = app.session.config.probe_hss_period_us;
     }
     if app.session.cached_probe_list.is_none() {
         app.session.cached_probe_list = Some(
@@ -225,8 +227,39 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
                                         p.as_str(),
                                     );
                                 }
+                                ui.selectable_value(
+                                    &mut app.session.edit_protocol,
+                                    PROTOCOL_JLINK_HSS.to_owned(),
+                                    "J-Link 高速 (HSS, SWD)",
+                                )
+                                .on_hover_text(
+                                    "曲线由 J-Link 探针按固定周期采样；表格、写参数、AI 读写照常。
+                                     需要电脑装有 SEGGER J-Link 软件。断点/单步/烧录/复位不可用，
+                                     要用时断开后切回 SWD 或 JTAG。",
+                                );
                             });
                         ui.end_row();
+
+                        if app.session.edit_protocol == PROTOCOL_JLINK_HSS {
+                            ui.label("高速采样率:");
+                            egui::ComboBox::from_id_salt("hss_period_combo")
+                                .selected_text(hss_rate_text(app.session.edit_hss_period_us))
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    for period in HSS_PERIOD_CHOICES_US {
+                                        ui.selectable_value(
+                                            &mut app.session.edit_hss_period_us,
+                                            period,
+                                            hss_rate_text(period),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "超过探针能力时 J-Link 驱动自动降到它支持的最高值；实际值看采集状态",
+                                );
+                            ui.end_row();
+                        }
 
                         ui.label("速度 (kHz):");
                         ui.add(
@@ -307,6 +340,7 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
         app.session.config.probe_chip = std::mem::take(&mut app.session.edit_chip);
         app.session.config.probe_protocol = std::mem::take(&mut app.session.edit_protocol);
         app.session.config.probe_speed_khz = app.session.edit_speed;
+        app.session.config.probe_hss_period_us = app.session.edit_hss_period_us;
         app.session.probe_id = app.session.edit_id.clone();
         app.session.cached_probe_list = None;
     }
@@ -315,6 +349,15 @@ fn settings_dialog(ctx: &egui::Context, app: &mut MemRW3App) {
         app.session.edit_protocol.clear();
         app.session.edit_id = None;
         app.session.cached_probe_list = None;
+    }
+}
+
+fn hss_rate_text(period_us: u32) -> String {
+    let hz = 1_000_000 / period_us.max(1);
+    if hz >= 1000 {
+        format!("{} kHz（{period_us} µs）", hz / 1000)
+    } else {
+        format!("{hz} Hz（{period_us} µs）")
     }
 }
 

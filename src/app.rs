@@ -218,6 +218,7 @@ impl MemRW3App {
         let chip = self.session.config.probe_chip.clone();
         let protocol = self.session.config.probe_protocol.clone();
         let speed = self.session.config.probe_speed_khz;
+        let hss_period_us = self.session.config.probe_hss_period_us;
         let probe_id = self.session.probe_id.clone();
         let connected = self.session.connected;
         self.ai_values = crate::ai_readonly::ReadState::default();
@@ -243,6 +244,7 @@ impl MemRW3App {
                 protocol,
                 speed_khz: speed,
                 selected_probe_id: probe_id,
+                hss_period_us,
             }) {
                 self.connection_pending = false;
                 self.show_plugin_toast(ToastLevel::Error, error);
@@ -1178,8 +1180,14 @@ struct SaveConfig {
     probe_chip: String,
     probe_protocol: String,
     probe_speed_khz: u32,
+    #[serde(default = "default_hss_period_us")]
+    probe_hss_period_us: u32,
     variables: Vec<SavedVariable>,
     plugins: Vec<SavedPluginConfig>,
+}
+
+fn default_hss_period_us() -> u32 {
+    crate::probe::hss::HSS_DEFAULT_PERIOD_US
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1205,6 +1213,7 @@ impl MemRW3App {
             probe_chip: self.session.config.probe_chip.clone(),
             probe_protocol: self.session.config.probe_protocol.clone(),
             probe_speed_khz: self.session.config.probe_speed_khz,
+            probe_hss_period_us: self.session.config.probe_hss_period_us,
             variables: self
                 .session
                 .config
@@ -1339,6 +1348,7 @@ impl MemRW3App {
         self.session.config.probe_chip = config.probe_chip;
         self.session.config.probe_protocol = config.probe_protocol;
         self.session.config.probe_speed_khz = config.probe_speed_khz;
+        self.session.config.probe_hss_period_us = config.probe_hss_period_us;
         self.ai_writes.invalidate();
         self.session.config.pool = new_pool;
         self.ai_values = crate::ai_readonly::ReadState::default();
