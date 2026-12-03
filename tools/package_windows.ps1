@@ -56,7 +56,7 @@ try {
     # 包内保留完整文档和 MCP 工具，Claude/Codex 配置指向 tools\memrw3_mcp.py。
     Copy-Item -LiteralPath (Join-Path $repo 'docs') -Destination (Join-Path $stage 'docs') -Recurse
     New-Item -ItemType Directory -Path (Join-Path $stage 'tools') | Out-Null
-    foreach ($tool in @('memrw3_mcp.py', 'pid_online.py')) {
+    foreach ($tool in @('memrw3_mcp.py', 'pid_online.py', 'history_tools.py')) {
         Copy-Item -LiteralPath (Join-Path $repo "tools\$tool") -Destination (Join-Path $stage 'tools')
     }
     @'

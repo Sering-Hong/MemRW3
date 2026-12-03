@@ -18,8 +18,8 @@ class ProtocolTests(unittest.TestCase):
         result = m.dispatch({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2024-11-05"}})
         self.assertEqual(result["result"]["protocolVersion"], "2024-11-05")
         tools = m.dispatch({"id":2, "method":"tools/list"})["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"list_sessions", "get_status", "list_variables", "read_variables", "get_history", "get_write_permissions", "write_variable", "get_write_result", "pid_begin", "pid_snapshot", "pid_apply", "pid_accept", "pid_rollback", "pid_end"})
-        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools if t["name"] != "write_variable" and not t["name"].startswith("pid_")))
+        self.assertEqual({t["name"] for t in tools}, {"list_sessions", "get_status", "list_variables", "read_variables", "get_history", "history_summary", "export_history", "get_write_permissions", "write_variable", "get_write_result", "pid_begin", "pid_snapshot", "pid_apply", "pid_accept", "pid_rollback", "pid_end"})
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools if t["name"] not in ("write_variable", "export_history") and not t["name"].startswith("pid_")))
         self.assertFalse(next(t for t in tools if t["name"] == "write_variable")["annotations"]["readOnlyHint"])
 
     def test_notifications_have_no_response(self):
@@ -49,6 +49,15 @@ class WriteToolTests(unittest.TestCase):
         with mock.patch.object(m,"select_session",return_value={}), mock.patch.object(m,"query_local",return_value={"state":"pending"}) as query:
             self.assertEqual(m.call_tool("write_variable",args)["state"],"pending")
             self.assertEqual(query.call_args.args[2]["value"],"18446744073709551615")
+
+class HistoryToolTests(unittest.TestCase):
+    def test_history_summary_routes_through_readonly_get_history(self):
+        reply = {"history": {"curve_name": "speed", "points": [{"time_s": 1.0, "value": 2.0}, {"time_s": 1.005, "value": 4.0}]}}
+        with mock.patch.object(m, "select_session", return_value={}), mock.patch.object(m, "query_local", return_value=reply) as query:
+            result = m.call_tool("history_summary", {"ids": [5], "seconds": 5})
+        self.assertEqual(result["curves"][0]["mean"], 3.0)
+        self.assertEqual(query.call_args.args[1], "get_history")
+        self.assertEqual(query.call_args.args[2], {"variable_id": 5, "seconds": 5.0, "limit": 10000})
 
 class TransportTests(unittest.TestCase):
     def test_authenticated_loopback_response_and_multiple_instances(self):
@@ -100,7 +109,7 @@ class TransportTests(unittest.TestCase):
         replies = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual(len(replies), 3)
         self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(replies[1]["result"]["tools"]), 14)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 16)
         self.assertTrue(replies[2]["result"]["isError"])
 
 if __name__ == "__main__":

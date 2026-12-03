@@ -91,11 +91,31 @@ TOOLS = [
         "limit": {"type": "integer", "minimum": 1, "maximum": 200}}),
     tool("read_variables", "批量读取软件已采集的最新值及原始字节；检查 stale 和时间字段，暂停值不能当实时值。", {
         "ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "maxItems": 128}}, ["ids"]),
-    tool("get_history", "读取指定变量 Chart 中保留的最近原始历史，不使用显示压缩，不新增采样。时间单位秒，最多10000点。", {
+    tool("get_history", "读取单个变量 Chart 中保留的最近原始历史（逐点JSON，体积大）。分析数据优先用 history_summary 或 export_history。时间单位秒，最多10000点。", {
         "variable_id": {"type": "integer", "minimum": 0},
         "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400},
         "limit": {"type": "integer", "minimum": 1, "maximum": 10000}}, ["variable_id"]),
 ]
+
+_COND = {"type": "object", "properties": {
+    "id": {"type": "integer", "minimum": 0},
+    "op": {"type": "string", "enum": ["lt", "le", "gt", "ge", "eq", "ne", "abs_lt", "abs_le", "abs_gt", "abs_ge"]},
+    "value": {"type": "number"}}, "required": ["id", "op", "value"], "additionalProperties": False}
+TOOLS.extend([
+    tool("history_summary", "一次读取多个变量的Chart原始历史，在本机算好后只返回紧凑结果：每条曲线点数、采样间隔中位/p95/最大、断档、min/max/mean/std；可选按状态变量分段统计、按多条件(全部满足)找持续事件、等宽时间桶min/max/mean、均匀重采样表。所有曲线取共同时间窗。只读。", {
+        "ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "maxItems": 16, "description": "要统计的变量ID，列顺序即此顺序"},
+        "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400, "description": "最近多少秒，默认30；每条最多10000点"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "segment_by": {"type": "integer", "minimum": 0, "description": "状态变量ID：按其取值连续段分段，给出每段时长与各列min/max/mean"},
+        "conditions": {"type": "array", "maxItems": 8, "items": _COND, "description": "事件条件，全部满足的连续区间算一次事件（采样保持对齐）"},
+        "min_event_ms": {"type": "number", "minimum": 0, "description": "事件最短持续时间，短于此计入rejected_short"},
+        "buckets": {"type": "integer", "minimum": 0, "maximum": 200, "description": "等宽时间桶数，0不输出"},
+        "aligned_rows": {"type": "integer", "minimum": 0, "maximum": 500, "description": "均匀重采样行数，0不输出"}}, ["ids"]),
+    tool("export_history", "把多个变量的Chart原始历史按时间对齐（采样保持）写成CSV到本机 %LOCALAPPDATA%/MemRW3/ai-export，返回路径和每条曲线统计，不返回逐点数据；保留最近20个文件。只写本机文件，不访问MCU。", {
+        "ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "maxItems": 64},
+        "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10000}}, ["ids"]),
+])
 
 TOOLS.extend([
     tool("get_write_permissions", "查询全部已加载的可写数值变量及类型界限；无需勾选或启用。"),
@@ -155,6 +175,12 @@ def call_tool(name, arguments):
     if name.startswith("pid_"):
         import pid_online
         return pid_online.call(name, arguments, call_tool)
+    if name in ("history_summary", "export_history"):
+        import history_tools
+        session = select_session(arguments.get("session_id"))
+        query = lambda method, args: query_local(session, method, args)
+        args = {k: v for k, v in arguments.items() if k != "session_id"}
+        return history_tools.summarize(query, args) if name == "history_summary" else history_tools.export(query, args)
     if name == "list_sessions":
         return {"sessions": [{k: s[k] for k in ("session_id", "pid", "started_at_ms", "server_version", "supports_guarded_write") if k in s} for s in sessions()],
                 "note": "退出异常时可能留下失效记录；get_status 会检查该会话是否响应。"}
