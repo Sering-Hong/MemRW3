@@ -16,26 +16,38 @@ def series(fn, n, dt=0.005, t0=100.0):
 
 
 class Backend:
-    """Mimics MemRW3 get_history replies: most-recent points, per-variable timing."""
-    def __init__(self, curves, names=None):
+    """Mimics MemRW3 history replies (native window semantics, batch or per-variable)."""
+    def __init__(self, curves, names=None, batch=True):
         self.curves = curves
         self.names = names or {}
+        self.batch = batch
         self.calls = []
+
+    def history(self, vid, args, columns):
+        points = [p for p in self.curves[vid] if args.get("before_s") is None or p["time_s"] < args["before_s"]]
+        end = points[-1]["time_s"] if points else 0.0
+        window = [p for p in points if p["time_s"] >= end - args["seconds"]]
+        kept = window[-args["limit"]:]
+        out = {"variable_id": vid, "curve_name": self.names.get(vid, f"v{vid}"), "truncated": len(kept) < len(window),
+               "retained_points": len(self.curves[vid])}
+        if columns:
+            out.update(t=[p["time_s"] for p in kept], v=[p["value"] for p in kept])
+        else:
+            out["points"] = kept
+        return out
 
     def __call__(self, method, args):
         self.calls.append((method, args))
-        if method != "get_history":
-            raise ValueError("unexpected method")
-        vid = args["variable_id"]
-        if vid not in self.curves:
-            raise ValueError("variable is not present in Chart")
-        points = self.curves[vid]
-        end = points[-1]["time_s"]
-        kept = [p for p in points if p["time_s"] >= end - args["seconds"]][-args["limit"]:]
-        return {"variable_id": vid, "status": {"connected": True},
-                "history": {"curve_name": self.names.get(vid, f"v{vid}"), "points": kept,
-                            "truncated": len(kept) < len([p for p in points if p["time_s"] >= end - args["seconds"]]),
-                            "retained_points": len(points)}}
+        if method == "get_history_batch" and self.batch:
+            assert len(args["ids"]) * args["limit"] <= h.MAX_BATCH_POINTS
+            return {"curves": [self.history(i, args, True) if i in self.curves else
+                               {"variable_id": i, "error": "variable is not present in Chart"} for i in args["ids"]]}
+        if method == "get_history":
+            vid = args["variable_id"]
+            if vid not in self.curves:
+                raise ValueError("variable is not present in Chart")
+            return {"variable_id": vid, "history": self.history(vid, args, False)}
+        raise ValueError("operation not supported")
 
 
 class SummaryTests(unittest.TestCase):
@@ -51,8 +63,8 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(speed["max"], 9.0)
         self.assertAlmostEqual(speed["mean"], 4.5, places=6)
         self.assertEqual(result["curves"][1]["dt_median_ms"], 10.0)
-        # one round trip per variable, no extra requests
-        self.assertEqual(len(backend.calls), 2)
+        # both curves in a single native batch request
+        self.assertEqual([c[0] for c in backend.calls], ["get_history_batch"])
         json.dumps(result, allow_nan=False)
 
     def test_gap_detection_and_nonfinite_values(self):
@@ -108,6 +120,28 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["missing"][0]["id"], 99)
         self.assertEqual(len(result["curves"]), 1)
 
+    def test_older_server_falls_back_to_per_variable_reads(self):
+        backend = Backend({1: series(lambda i: 1.0, 50), 2: series(lambda i: 2.0, 50)}, batch=False)
+        result = h.summarize(backend, {"ids": [1, 2, 3]})
+        self.assertEqual([c["mean"] for c in result["curves"]], [1.0, 2.0])
+        self.assertEqual(result["missing"][0]["id"], 3)
+        self.assertEqual([c[0] for c in backend.calls], ["get_history_batch"] + ["get_history"] * 3)
+
+    def test_before_s_pages_to_older_window(self):
+        backend = Backend({1: series(lambda i: float(i), 1000)})
+        latest = h.summarize(backend, {"ids": [1], "seconds": 1})
+        older = h.summarize(backend, {"ids": [1], "seconds": 1, "before_s": latest["window"]["start_s"]})
+        self.assertLess(older["window"]["end_s"], latest["window"]["start_s"])
+        self.assertLess(older["curves"][0]["max"], latest["curves"][0]["min"])
+
+    def test_large_batches_are_split_under_native_point_cap(self):
+        curves = {i: series(lambda k: 1.0, 20) for i in range(64)}
+        backend = Backend(curves)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(h, "export_dir", return_value=pathlib.Path(d)):
+            result = h.export(backend, {"ids": list(range(64)), "limit": 10000})
+        self.assertEqual(len(result["curves"]), 64)
+        self.assertEqual(len(backend.calls), 4)
+
     def test_transport_failure_aborts_immediately(self):
         def down(method, args):
             raise ValueError("MemRW3 读取失败：connection refused")
@@ -123,6 +157,41 @@ class SummaryTests(unittest.TestCase):
                     {"ids": [1], "buckets": 1000}]:
             with self.assertRaises(ValueError):
                 h.summarize(backend, bad)
+
+
+class CaptureTests(unittest.TestCase):
+    def backend(self):
+        caps = {
+            1: {"id": 1, "condition": "state 变为等于 5", "pre_s": 0.1, "post_s": 0.3, "truncated": False,
+                "curves": [{"curve": "speed", "variable": "g.speed", "comment": "转速",
+                            "t": [-0.01, 0.0, 0.01, 0.02], "v": [100.0, 50.0, 900.0, 20.0]}],
+                "params": [{"variable": "kp", "value": "0.1"}, {"variable": "ki", "value": "0.001"}]},
+            2: {"id": 2, "curves": [], "params": [{"variable": "kp", "value": "0.2"}, {"variable": "ki", "value": "0.001"}]},
+        }
+        def query(method, args):
+            self.assertEqual(method, "get_capture")
+            if args["capture_id"] not in caps:
+                raise ValueError("capture not found")
+            return caps[args["capture_id"]]
+        return query
+
+    def test_capture_stats_diff_and_export(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(h, "export_dir", return_value=pathlib.Path(d)):
+            result = h.capture(self.backend(), {"capture_id": 1, "compare_with": 2, "export": True})
+            stats = result["curves"][0]
+            self.assertEqual(stats["at_trigger"], 50.0)
+            self.assertEqual(stats["max"], 900.0)
+            self.assertEqual(stats["t_max_ms"], 10.0)
+            self.assertNotIn("points", result)
+            self.assertEqual(result["param_diff"]["changed"], [{"variable": "kp", "before": "0.2", "after": "0.1"}])
+            lines = pathlib.Path(result["export_path"]).read_text(encoding="utf-8-sig").splitlines()
+            self.assertEqual(lines[0], "t_rel_s,speed")
+            self.assertEqual(len(lines), 5)
+        with_points = h.capture(self.backend(), {"capture_id": 1, "include_points": True, "include_params": False})
+        self.assertEqual(with_points["points"][0]["v"][2], 900.0)
+        self.assertNotIn("params", with_points)
+        with self.assertRaises(ValueError):
+            h.capture(self.backend(), {"capture_id": -1})
 
 
 class ExportTests(unittest.TestCase):

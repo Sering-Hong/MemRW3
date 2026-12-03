@@ -7,7 +7,7 @@ import socket
 import sys
 
 PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
-MAX_REPLY = 8 * 1024 * 1024
+MAX_REPLY = 32 * 1024 * 1024
 
 
 def session_dir():
@@ -91,10 +91,21 @@ TOOLS = [
         "limit": {"type": "integer", "minimum": 1, "maximum": 200}}),
     tool("read_variables", "批量读取软件已采集的最新值及原始字节；检查 stale 和时间字段，暂停值不能当实时值。", {
         "ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "maxItems": 128}}, ["ids"]),
-    tool("get_history", "读取单个变量 Chart 中保留的最近原始历史（逐点JSON，体积大）。分析数据优先用 history_summary 或 export_history。时间单位秒，最多10000点。", {
+    tool("get_history", "读取单个变量 Chart 中保留的原始历史（体积大）。分析数据优先用 history_summary 或 export_history。时间单位秒，每页最多10000点；用返回的 next_before_s 作 before_s 向前翻页。", {
         "variable_id": {"type": "integer", "minimum": 0},
         "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 10000}}, ["variable_id"]),
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "before_s": {"type": "number", "description": "只取 time_s 小于此值的点，用于向前翻页"},
+        "format": {"type": "string", "enum": ["points", "columns"], "description": "columns 返回 t/v 两列数组，体积约为 points 的一半"}}, ["variable_id"]),
+    tool("list_chart_curves", "列出 Chart 中的曲线：变量ID、名称、注释、保留点数、首末时间、最近1秒实际采样率，以及软件总采样率 sampling_hz。看数据前先用它确认哪些变量在采、采多快。"),
+    tool("list_captures", "列出触发抓取的设置（触发曲线、条件、阈值、前后时长、是否布防、状态）和已抓到的片段摘要（最多保留50个）。"),
+    tool("get_capture", "读取一个触发抓取片段：各曲线在触发时刻值、最大/最小及其相对时刻、平均、首末值，以及触发时的表格参数快照。可与另一片段比较参数差异，可导出CSV；默认不返回逐点数据。", {
+        "capture_id": {"type": "integer", "minimum": 0},
+        "curves": {"type": "array", "items": {"type": "string"}, "maxItems": 64, "description": "只要这些曲线名或变量路径"},
+        "compare_with": {"type": "integer", "minimum": 0, "description": "与该片段比较参数快照"},
+        "include_params": {"type": "boolean", "description": "默认 true"},
+        "include_points": {"type": "boolean", "description": "默认 false；true 时附 t/v 数组"},
+        "export": {"type": "boolean", "description": "true 时写 CSV 到 %LOCALAPPDATA%/MemRW3/ai-export"}}, ["capture_id"]),
 ]
 
 _COND = {"type": "object", "properties": {
@@ -109,12 +120,22 @@ TOOLS.extend([
         "segment_by": {"type": "integer", "minimum": 0, "description": "状态变量ID：按其取值连续段分段，给出每段时长与各列min/max/mean"},
         "conditions": {"type": "array", "maxItems": 8, "items": _COND, "description": "事件条件，全部满足的连续区间算一次事件（采样保持对齐）"},
         "min_event_ms": {"type": "number", "minimum": 0, "description": "事件最短持续时间，短于此计入rejected_short"},
+        "before_s": {"type": "number", "description": "只看此时刻之前的窗口；传上次结果的 window.start_s 即向前翻一窗"},
         "buckets": {"type": "integer", "minimum": 0, "maximum": 200, "description": "等宽时间桶数，0不输出"},
         "aligned_rows": {"type": "integer", "minimum": 0, "maximum": 500, "description": "均匀重采样行数，0不输出"}}, ["ids"]),
     tool("export_history", "把多个变量的Chart原始历史按时间对齐（采样保持）写成CSV到本机 %LOCALAPPDATA%/MemRW3/ai-export，返回路径和每条曲线统计，不返回逐点数据；保留最近20个文件。只写本机文件，不访问MCU。", {
         "ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "maxItems": 64},
         "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 10000}}, ["ids"]),
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "before_s": {"type": "number"}}, ["ids"]),
+    tool("set_trigger", "设置并布防/撤防软件 Chart 的触发抓取（只改上位机界面状态，不写MCU）。省略的字段保持原值；arm 默认 true。触发判据在主机样本上判断，时间分辨率等于主机采样周期。", {
+        "variable_id": {"type": "integer", "minimum": 0, "description": "触发曲线的变量ID，必须已在 Chart"},
+        "edge": {"type": "string", "enum": ["Rising", "Falling", "Either", "Equals", "Change"], "description": "上升越过/下降越过/任意越过/变为等于/值变化"},
+        "threshold": {"type": "number"},
+        "pre_ms": {"type": "number", "minimum": 0, "maximum": 600000},
+        "post_ms": {"type": "number", "minimum": 1, "maximum": 600000},
+        "continuous": {"type": "boolean", "description": "true 时抓到后继续等待下一次"},
+        "arm": {"type": "boolean"}}),
 ])
 
 TOOLS.extend([
@@ -130,6 +151,8 @@ TOOLS.extend([
         ["variable_id","value","expected_value","request_key"]),
 ])
 for definition in TOOLS:
+    if definition["name"] == "set_trigger":
+        definition["annotations"] = {"readOnlyHint":False,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False}
     if definition["name"] == "write_variable":
         definition["annotations"] = {"readOnlyHint":False,"destructiveHint":True,"idempotentHint":False,"openWorldHint":False}
 
@@ -175,12 +198,14 @@ def call_tool(name, arguments):
     if name.startswith("pid_"):
         import pid_online
         return pid_online.call(name, arguments, call_tool)
-    if name in ("history_summary", "export_history"):
+    if name in ("history_summary", "export_history", "get_capture"):
         import history_tools
         session = select_session(arguments.get("session_id"))
         query = lambda method, args: query_local(session, method, args)
         args = {k: v for k, v in arguments.items() if k != "session_id"}
-        return history_tools.summarize(query, args) if name == "history_summary" else history_tools.export(query, args)
+        handler = {"history_summary": history_tools.summarize, "export_history": history_tools.export,
+                   "get_capture": history_tools.capture}[name]
+        return handler(query, args)
     if name == "list_sessions":
         return {"sessions": [{k: s[k] for k in ("session_id", "pid", "started_at_ms", "server_version", "supports_guarded_write") if k in s} for s in sessions()],
                 "note": "退出异常时可能留下失效记录；get_status 会检查该会话是否响应。"}
@@ -203,7 +228,7 @@ def dispatch(request):
     if method == "initialize":
         version = params.get("protocolVersion")
         reply["result"] = {"protocolVersion": version if isinstance(version, str) and version in PROTOCOLS else "2025-11-25",
-                           "capabilities": {"tools": {}}, "serverInfo": {"name": "memrw3", "version": "2.2.0"},
+                           "capabilities": {"tools": {}}, "serverInfo": {"name": "memrw3", "version": "2.3.0"},
                            "instructions": "MemRW3 starts with read/write access to all loaded numeric variables; no GUI enable switch, allowlist or manual range authorization is needed. Write only for a user-requested parameter change after checking current variable identity and values. Supply an expected old value and unique request_key; poll get_write_result. Never retry uncertain writes automatically. For PID trials use pid_begin/snapshot/apply/accept/rollback/end. Change one gain per trial, respect max_step and observation time. A checkpoint is not proof of stability; never guess safety thresholds. No probe connection, halt, reset or flash tools."}
     elif method == "ping":
         reply["result"] = {}

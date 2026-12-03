@@ -59,6 +59,15 @@ def _float(args, name, default, lo, hi, open_low=False):
     return float(value)
 
 
+def _before(args):
+    value = args.get("before_s")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("before_s must be a finite number")
+    return float(value)
+
+
 def _ids(args, limit):
     ids = args.get("ids")
     if not isinstance(ids, list) or not 1 <= len(ids) <= limit:
@@ -68,16 +77,28 @@ def _ids(args, limit):
     return list(dict.fromkeys(ids))
 
 
+MAX_BATCH_POINTS = 200_000  # native get_history_batch bound on ids x limit
+
+
+def _float_or_nan(value):
+    return float(value) if value is not None else math.nan
+
+
 class Curve:
-    def __init__(self, vid, reply):
-        history = reply.get("history") or {}
+    def __init__(self, vid, history):
+        """history: one native history object, in points or columns format."""
         self.id = vid
         self.name = str(history.get("curve_name") or f"v{vid}")
         self.truncated = bool(history.get("truncated"))
         self.retained = history.get("retained_points")
-        pts = history.get("points") or []
-        self.t = [float(p["time_s"]) for p in pts]
-        self.v = [float(p["value"]) if p.get("value") is not None else math.nan for p in pts]
+        self.next_before_s = history.get("next_before_s")
+        if "t" in history:
+            self.t = [float(t) for t in history["t"]]
+            self.v = [_float_or_nan(v) for v in history["v"]]
+        else:
+            pts = history.get("points") or []
+            self.t = [float(p["time_s"]) for p in pts]
+            self.v = [_float_or_nan(p.get("value")) for p in pts]
 
     def clip(self, start, end):
         lo = bisect.bisect_left(self.t, start)
@@ -98,11 +119,35 @@ class Curve:
         return [num(min(vals)), num(max(vals)), num(sum(vals) / len(vals))]
 
 
-def fetch(query, ids, seconds, limit):
+def _window_args(seconds, limit, before_s):
+    args = {"seconds": seconds, "limit": limit}
+    if before_s is not None:
+        args["before_s"] = before_s
+    return args
+
+
+def fetch(query, ids, seconds, limit, before_s=None):
+    """All curves in as few UI frames as possible; falls back to per-variable reads on older servers."""
     curves, missing = [], []
+    step = max(1, MAX_BATCH_POINTS // limit)
+    try:
+        for k in range(0, len(ids), step):
+            reply = query("get_history_batch", dict(_window_args(seconds, limit, before_s), ids=ids[k:k + step]))
+            for entry in reply.get("curves", []):
+                vid = entry.get("variable_id")
+                if "error" in entry:
+                    missing.append({"id": vid, "error": entry["error"]})
+                else:
+                    curves.append(Curve(vid, entry))
+        return curves, missing
+    except ValueError as error:
+        if "operation not supported" not in str(error):
+            raise
+        curves, missing = [], []
     for vid in ids:
         try:
-            curves.append(Curve(vid, query("get_history", {"variable_id": vid, "seconds": seconds, "limit": limit})))
+            reply = query("get_history", dict(_window_args(seconds, limit, before_s), variable_id=vid))
+            curves.append(Curve(vid, reply.get("history") or {}))
         except ValueError as error:
             text = str(error)
             # Only per-variable answers are skipped; transport or UI failures abort at once
@@ -225,7 +270,8 @@ def summarize(query, args):
         raise ValueError("segment_by must be a variable id")
 
     extra = [c["id"] for c in conditions] + ([segment_by] if segment_by is not None else [])
-    curves, missing = fetch(query, list(dict.fromkeys(ids + extra)), seconds, limit)
+    before_s = _before(args)
+    curves, missing = fetch(query, list(dict.fromkeys(ids + extra)), seconds, limit, before_s)
     by_id = {c.id: c for c in curves}
     window = common_window(curves, seconds)
     result = {"missing": missing} if missing else {}
@@ -239,7 +285,8 @@ def summarize(query, args):
     columns = [by_id[i] for i in ids if i in by_id]
     result.update({
         "window": {"start_s": round(start, 4), "end_s": round(end, 4), "span_ms": ms(end - start),
-                   "note": "common overlap of all fetched curves; time_s is the acquisition timer"},
+                   "note": "common overlap of all fetched curves; time_s is the acquisition timer; "
+                           "pass before_s=start_s to look at the preceding window"},
         "curves": [curve_summary(c) for c in columns],
     })
     if segment_by is not None:
@@ -278,7 +325,7 @@ def export(query, args):
     ids = _ids(args, MAX_EXPORT_IDS)
     seconds = _float(args, "seconds", 30.0, 0.0, 86400.0, open_low=True)
     limit = _int(args, "limit", 10000, 1, 10000)
-    curves, missing = fetch(query, ids, seconds, limit)
+    curves, missing = fetch(query, ids, seconds, limit, _before(args))
     window = common_window(curves, seconds)
     if window is None:
         raise ValueError("no samples retained for the requested variables")
@@ -301,17 +348,87 @@ def export(query, args):
                     cursors[k] += 1
                 row.append(_cell(c.v[cursors[k] - 1]) if cursors[k] else "")
             writer.writerow(row)
-    old = sorted(directory.glob("history-*.csv"), key=lambda p: (p.stat().st_mtime, p.name))
-    for stale in old[:-KEEP_EXPORTS]:
-        if stale != path:
-            try:
-                stale.unlink()
-            except OSError:
-                pass
+    _prune(directory, "history-*.csv", path)
     result = {"path": str(path), "rows": len(times), "columns": ["time_s"] + [c.name for c in curves],
               "fill": "sample-and-hold; empty before a curve's first sample",
               "window": {"start_s": round(start, 4), "end_s": round(end, 4), "span_ms": ms(end - start)},
               "curves": [curve_summary(c) for c in curves]}
     if missing:
         result["missing"] = missing
+    return result
+
+
+def _prune(directory, pattern, keep_path):
+    old = sorted(directory.glob(pattern), key=lambda p: (p.stat().st_mtime, p.name))
+    for stale in old[:-KEEP_EXPORTS]:
+        if stale != keep_path:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+
+def _capture_curve_stats(curve):
+    t, v = curve.get("t") or [], [_float_or_nan(x) for x in curve.get("v") or []]
+    pairs = [(a, b) for a, b in zip(t, v) if math.isfinite(b)]
+    out = {"curve": curve.get("curve"), "variable": curve.get("variable"), "comment": curve.get("comment"), "n": len(t)}
+    if not pairs:
+        return out
+    vals = [b for _, b in pairs]
+    at_zero = [b for a, b in pairs if a <= 1e-9]
+    t_max = max(pairs, key=lambda p: p[1])[0]
+    t_min = min(pairs, key=lambda p: p[1])[0]
+    out.update({"t_first_ms": ms(pairs[0][0]), "t_last_ms": ms(pairs[-1][0]),
+                "min": num(min(vals)), "t_min_ms": ms(t_min), "max": num(max(vals)), "t_max_ms": ms(t_max),
+                "mean": num(sum(vals) / len(vals)), "first": num(vals[0]), "at_trigger": num(at_zero[-1]) if at_zero else None,
+                "last": num(vals[-1])})
+    return out
+
+
+def capture(query, args):
+    cid = args.get("capture_id")
+    if isinstance(cid, bool) or not isinstance(cid, int) or cid < 0:
+        raise ValueError("capture_id must be a non-negative integer")
+    native = {"capture_id": cid}
+    if args.get("curves") is not None:
+        native["curves"] = args["curves"]
+    data = query("get_capture", native)
+    result = {k: data[k] for k in ("id", "unix_ms", "session_time_s", "condition", "pre_s", "post_s", "truncated", "note") if k in data}
+    result["curves"] = [_capture_curve_stats(c) for c in data.get("curves", [])]
+    params = data.get("params", [])
+    if args.get("include_params", True):
+        result["params"] = params
+    compare = args.get("compare_with")
+    if compare is not None:
+        if isinstance(compare, bool) or not isinstance(compare, int) or compare < 0:
+            raise ValueError("compare_with must be a capture id")
+        other = {p["variable"]: p["value"] for p in query("get_capture", {"capture_id": compare, "curves": []}).get("params", [])}
+        mine = {p["variable"]: p["value"] for p in params}
+        result["param_diff"] = {"against": compare, "changed": [
+            {"variable": k, "before": other.get(k), "after": mine.get(k)}
+            for k in sorted(set(other) | set(mine)) if other.get(k) != mine.get(k)]}
+    if args.get("include_points", False):
+        result["points"] = [{"curve": c.get("curve"), "t": c.get("t"), "v": c.get("v")} for c in data.get("curves", [])]
+    if args.get("export", False):
+        curves = data.get("curves", [])
+        directory = export_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+        path = directory / f"capture-{cid}-{stamp}.csv"
+        series = [(c.get("t") or [], [_float_or_nan(x) for x in c.get("v") or []]) for c in curves]
+        times = sorted({t for ts, _ in series for t in ts})
+        cursors = [0] * len(series)
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["t_rel_s"] + [c.get("curve") for c in curves])
+            for t in times:
+                row = [_cell(t)]
+                for k, (ts, vs) in enumerate(series):
+                    while cursors[k] < len(ts) and ts[cursors[k]] <= t:
+                        cursors[k] += 1
+                    row.append(_cell(vs[cursors[k] - 1]) if cursors[k] else "")
+                writer.writerow(row)
+        _prune(directory, "capture-*.csv", path)
+        result["export_path"] = str(path)
+    result["time_note"] = "times are relative to the trigger sample (t=0); *_ms fields are milliseconds"
     return result

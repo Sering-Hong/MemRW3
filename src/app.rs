@@ -148,7 +148,8 @@ impl MemRW3App {
             .observe(&self.session.config.pool, frame_data);
         let status = serde_json::json!({
             "session_id":service.session_id,"pid":std::process::id(),"readonly":!self.ai_writes.enabled(),
-            "server_version":"2.2.0","ai_write_enabled":self.ai_writes.enabled(),
+            "server_version":"2.3.0","ai_write_enabled":self.ai_writes.enabled(),
+            "sampling_hz":self.session.sampling_hz,
             "connection_pending":self.connection_pending,
             "generated_at_ms":crate::ai_readonly::now_ms(),"connected":self.session.connected,
             "running":self.session.is_running(),
@@ -164,6 +165,12 @@ impl MemRW3App {
         let worker = &self.probe_worker;
         service.process(|method, args, deadline| match method {
             "get_write_permissions" => Ok(writes.permissions(&self.session.config.pool)),
+            // Host-side Chart trigger only; never reaches the probe or target.
+            "set_trigger" => self
+                .plugins
+                .iter_mut()
+                .find_map(|plugin| plugin.ai_set_trigger(args))
+                .unwrap_or_else(|| Err("Chart plugin unavailable".into())),
             "get_write_result" => writes.result(args),
             "write_variable" => {
                 let id = *next_id;

@@ -1,3 +1,4 @@
+mod ai_view;
 mod capture;
 mod capture_ui;
 mod fft;

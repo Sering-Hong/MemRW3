@@ -478,30 +478,39 @@ impl MemRWPlugin for ChartPluginState {
     fn readonly_history(
         &self,
         variable_id: usize,
-        seconds: f64,
-        limit: usize,
+        query: &crate::ui::plugin::HistoryQuery,
     ) -> Option<serde_json::Value> {
         let legend = self
             .legends
             .iter()
             .find(|line| line.variable_id == variable_id)?;
-        let end = legend.data_history.back().map(|point| point.x);
-        let cutoff = end.unwrap_or(0.0) - seconds;
-        let mut points: Vec<_> = legend
-            .data_history
-            .iter()
-            .rev()
-            .take_while(|point| point.x >= cutoff)
-            .take(limit.saturating_add(1))
-            .map(|point| serde_json::json!({"time_s":point.x,"value":point.y}))
-            .collect();
-        let truncated = points.len() > limit;
-        points.truncate(limit);
-        points.reverse();
+        Some(super::ai_view::history(legend, query))
+    }
+
+    fn readonly_chart_curves(&self) -> Option<serde_json::Value> {
+        Some(super::ai_view::curves(&self.legends))
+    }
+
+    fn readonly_captures(&self) -> Option<serde_json::Value> {
+        Some(super::ai_view::captures(&self.capture, &self.legends))
+    }
+
+    fn readonly_capture(
+        &self,
+        capture_id: u64,
+        curves: Option<&[String]>,
+    ) -> Option<Result<serde_json::Value, String>> {
+        Some(super::ai_view::capture(&self.capture, capture_id, curves))
+    }
+
+    fn ai_set_trigger(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value, String>> {
         Some(
-            serde_json::json!({"curve_name":legend.curve_name,"retained_points":legend.data_history.len(),
-            "end_time_s":end,"requested_seconds":seconds,"truncated":truncated,"points":points,
-            "display_compressed":false,"retention_limited":legend.buffer_size>0}),
+            self.capture.ai_configure(&self.legends, args).map(|()| {
+                super::ai_view::captures(&self.capture, &self.legends)["trigger"].clone()
+            }),
         )
     }
 
@@ -2920,13 +2929,19 @@ mod readonly_history_tests {
             legend.push_prepared(i as f64, i as f64);
         }
         chart.legends.push(legend);
-        let history = chart.readonly_history(3, 10.0, 5).unwrap();
+        let q = |seconds, limit| crate::ui::plugin::HistoryQuery {
+            seconds,
+            limit,
+            before_s: None,
+            columns: false,
+        };
+        let history = chart.readonly_history(3, &q(10.0, 5)).unwrap();
         assert_eq!(history["points"].as_array().unwrap().len(), 5);
         assert_eq!(history["points"][0]["time_s"], 95.0);
         assert_eq!(history["truncated"], true);
         assert_eq!(history["display_compressed"], false);
         assert_eq!(chart.legends[0].data_history.len(), 100);
-        assert!(chart.readonly_history(4, 10.0, 5).is_none());
+        assert!(chart.readonly_history(4, &q(10.0, 5)).is_none());
     }
 }
 
