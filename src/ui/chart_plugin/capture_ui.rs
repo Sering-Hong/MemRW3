@@ -179,6 +179,86 @@ impl CaptureState {
         self.status = "等待触发…".into();
     }
 
+    /// Delete captures by id, or all when `ids` is None. Returns how many were removed.
+    pub fn ai_delete(&mut self, ids: Option<&[u64]>) -> usize {
+        let before = self.captures.len();
+        match ids {
+            None => self.captures.clear(),
+            Some(ids) => self.captures.retain(|c| !ids.contains(&c.id)),
+        }
+        let kept: HashSet<u64> = self.captures.iter().map(|c| c.id).collect();
+        self.checked.retain(|id| kept.contains(id));
+        before - self.captures.len()
+    }
+
+    pub fn status_text(&self) -> &str {
+        &self.status
+    }
+
+    /// Trigger settings from the AI interface. Only host-side Chart state changes;
+    /// omitted fields keep their current value. `arm` defaults to true.
+    pub fn ai_configure(
+        &mut self,
+        legends: &[ChartLegend],
+        args: &serde_json::Value,
+    ) -> Result<(), String> {
+        let number = |name: &str| -> Result<Option<f64>, String> {
+            match args.get(name) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .map(Some)
+                    .ok_or_else(|| format!("{name} must be a finite number")),
+            }
+        };
+        let source = match args.get("variable_id") {
+            None => self.source,
+            Some(v) => {
+                let id = v
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                    .ok_or("variable_id must be a non-negative integer")?;
+                if !legends.iter().any(|l| l.variable_id == id) {
+                    return Err("variable_id is not a Chart curve; call list_chart_curves".into());
+                }
+                Some(id)
+            }
+        };
+        let edge = match args.get("edge") {
+            None => self.edge,
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| "edge must be Rising, Falling, Either, Equals or Change")?,
+        };
+        let threshold = number("threshold")?.unwrap_or(self.threshold);
+        let pre_ms = number("pre_ms")?.map_or(self.pre_ms, |v| clamp_ms(v, 0.0));
+        let post_ms = number("post_ms")?.map_or(self.post_ms, |v| clamp_ms(v, 1.0));
+        let continuous = match args.get("continuous") {
+            None => self.continuous,
+            Some(v) => v.as_bool().ok_or("continuous must be a boolean")?,
+        };
+        let arm = match args.get("arm") {
+            None => true,
+            Some(v) => v.as_bool().ok_or("arm must be a boolean")?,
+        };
+        if arm && source.is_none() {
+            return Err("variable_id is required before arming".into());
+        }
+        self.source = source;
+        self.edge = edge;
+        self.threshold = threshold;
+        self.pre_ms = pre_ms;
+        self.post_ms = post_ms;
+        self.continuous = continuous;
+        self.bar_open = true;
+        if arm {
+            self.arm(legends);
+        } else {
+            self.disarm("AI 已撤防");
+        }
+        Ok(())
+    }
+
     pub fn toggle_arm(&mut self, legends: &[ChartLegend]) {
         if self.armed {
             self.disarm("已撤防");
@@ -837,6 +917,72 @@ mod tests {
 
     fn push(legends: &mut [ChartLegend], t: f64, y: f64) {
         legends[0].push_prepared(t, y);
+    }
+
+    #[test]
+    fn ai_configure_arms_validates_and_feeds_captures_view() {
+        let (pool, mut legends) = setup();
+        let id = legends[0].variable_id;
+        let mut state = CaptureState::default();
+        assert!(
+            state
+                .ai_configure(&legends, &serde_json::json!({"edge":"Rising"}))
+                .is_err()
+        );
+        assert!(
+            state
+                .ai_configure(&legends, &serde_json::json!({"variable_id":id+99}))
+                .is_err()
+        );
+        assert!(
+            state
+                .ai_configure(
+                    &legends,
+                    &serde_json::json!({"variable_id":id,"edge":"Bogus"})
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .ai_configure(
+                    &legends,
+                    &serde_json::json!({"variable_id":id,"pre_ms":"x"})
+                )
+                .is_err()
+        );
+        assert!(!state.armed && state.source.is_none());
+        for i in 0..10 {
+            push(&mut legends, i as f64 * 0.01, 0.0);
+        }
+        state
+            .ai_configure(&legends, &serde_json::json!({"variable_id":id,"edge":"Equals","threshold":5.0,"pre_ms":20.0,"post_ms":1e9}))
+            .unwrap();
+        assert!(state.armed && state.bar_open);
+        assert_eq!(state.post_ms, 600_000.0);
+        state
+            .ai_configure(&legends, &serde_json::json!({"post_ms":30.0}))
+            .unwrap();
+        assert_eq!(state.edge, TriggerEdge::Equals);
+        push(&mut legends, 0.10, 5.0);
+        for i in 11..=14 {
+            push(&mut legends, i as f64 * 0.01, 5.0);
+        }
+        assert!(state.tick(&legends, &pool, true));
+        let view = super::super::ai_view::captures(&state, &legends);
+        assert_eq!(view["captures"].as_array().unwrap().len(), 1);
+        assert_eq!(view["trigger"]["armed"], false);
+        let full =
+            super::super::ai_view::capture(&state, 1, Some(&["target".to_string()])).unwrap();
+        assert_eq!(
+            full["curves"][0]["t"].as_array().unwrap().len(),
+            full["curves"][0]["v"].as_array().unwrap().len()
+        );
+        assert!(super::super::ai_view::capture(&state, 1, Some(&["none".to_string()])).unwrap()["curves"].as_array().unwrap().is_empty());
+        assert!(super::super::ai_view::capture(&state, 9, None).is_err());
+        state
+            .ai_configure(&legends, &serde_json::json!({"arm":false}))
+            .unwrap();
+        assert!(!state.armed);
     }
 
     #[test]

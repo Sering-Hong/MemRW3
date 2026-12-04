@@ -171,7 +171,36 @@ pub trait MemRWPlugin {
         Vec::new()
     }
 
-    fn readonly_history(&self, _variable_id: usize, _seconds: f64, _limit: usize) -> Option<Value> {
+    fn readonly_history(&self, _variable_id: usize, _query: &HistoryQuery) -> Option<Value> {
+        None
+    }
+
+    /// Chart curves with retained point counts and recent sample rate (AI interface).
+    fn readonly_chart_curves(&self) -> Option<Value> {
+        None
+    }
+
+    /// Trigger settings and a summary of the triggered captures (AI interface).
+    fn readonly_captures(&self) -> Option<Value> {
+        None
+    }
+
+    /// One triggered capture with its curves and parameter snapshot (AI interface).
+    fn readonly_capture(
+        &self,
+        _capture_id: u64,
+        _curves: Option<&[String]>,
+    ) -> Option<Result<Value, String>> {
+        None
+    }
+
+    /// Concrete plugin access for AI control operations (Table/Chart).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
+    /// Configure and arm/disarm the host-side trigger. Host UI state only; never touches the target.
+    fn ai_set_trigger(&mut self, _args: &Value) -> Option<Result<Value, String>> {
         None
     }
 
@@ -182,6 +211,15 @@ pub trait MemRWPlugin {
     fn load_config(&mut self, _payload: &Value, _pool: &mut VariablePool) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// Bounded window of retained Chart history requested through the AI interface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistoryQuery {
+    pub seconds: f64,          // 窗口长度 s，从窗口末端往前
+    pub limit: usize,          // 最多返回点数，超出时保留最新的
+    pub before_s: Option<f64>, // 只取 time_s 严格小于此值的点，用于向前翻页
+    pub columns: bool,         // true 时返回 t/v 两列数组，否则逐点对象
 }
 
 pub fn temp_text_value(

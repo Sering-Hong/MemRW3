@@ -186,26 +186,128 @@ impl ReadState {
                     return Err("unknown variable_id".into());
                 }
                 let limit = integer(args, "limit", 1000, 1, 10000)?;
-                let seconds = args
-                    .get("seconds")
-                    .map(|v| v.as_f64().unwrap_or(f64::NAN))
-                    .unwrap_or(10.0);
-                if !seconds.is_finite() || seconds <= 0.0 || seconds > 86400.0 {
-                    return Err("seconds must be in (0,86400]".into());
-                }
+                let columns = match args.get("format") {
+                    None => false,
+                    Some(Value::String(f)) if f == "points" => false,
+                    Some(Value::String(f)) if f == "columns" => true,
+                    _ => return Err("format must be points or columns".into()),
+                };
+                let query = history_query(args, limit, columns)?;
                 for plugin in plugins {
-                    if let Some(history) = plugin.readonly_history(id, seconds, limit) {
+                    if let Some(history) = plugin.readonly_history(id, &query) {
                         return Ok(
                             json!({"variable_id":id,"generated_at_ms":generated_at,"status":status,"history":history,
-                            "time_note":"time_s is relative to the acquisition timer, not UTC. Historical points do not prove current target state."}),
+                            "time_note":HISTORY_TIME_NOTE}),
                         );
                     }
                 }
-                Err("variable is not present in Chart; add it manually to collect history".into())
+                Err(NOT_IN_CHART.into())
+            }
+            "get_history_batch" => {
+                // One UI frame for many curves, always in compact columns.
+                let ids = args
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .ok_or("ids must be an array")?;
+                if ids.is_empty() || ids.len() > 64 {
+                    return Err("ids must contain 1..64 variable IDs".into());
+                }
+                let limit = integer(args, "limit", 10000, 1, 10000)?;
+                if ids.len() * limit > MAX_BATCH_POINTS {
+                    return Err(format!(
+                        "ids x limit must not exceed {MAX_BATCH_POINTS}; lower limit or split the batch"
+                    ));
+                }
+                let query = history_query(args, limit, true)?;
+                let mut curves = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let id = id
+                        .as_u64()
+                        .and_then(|id| usize::try_from(id).ok())
+                        .ok_or("invalid variable ID")?;
+                    let entry = if pool.get(id).is_none() {
+                        json!({"variable_id":id,"error":"unknown variable_id"})
+                    } else {
+                        plugins
+                            .iter()
+                            .find_map(|p| p.readonly_history(id, &query))
+                            .unwrap_or_else(|| json!({"variable_id":id,"error":NOT_IN_CHART}))
+                    };
+                    curves.push(entry);
+                }
+                Ok(
+                    json!({"generated_at_ms":generated_at,"status":status,"curves":curves,"time_note":HISTORY_TIME_NOTE}),
+                )
+            }
+            "list_chart_curves" => plugins
+                .iter()
+                .find_map(|p| p.readonly_chart_curves())
+                .map(|mut v| {
+                    v["generated_at_ms"] = json!(generated_at);
+                    v["sampling_hz"] = status["sampling_hz"].clone();
+                    v
+                })
+                .ok_or_else(|| "Chart plugin unavailable".into()),
+            "list_captures" => plugins
+                .iter()
+                .find_map(|p| p.readonly_captures())
+                .ok_or_else(|| "Chart plugin unavailable".into()),
+            "get_capture" => {
+                let id = args
+                    .get("capture_id")
+                    .and_then(Value::as_u64)
+                    .ok_or("capture_id must be a non-negative integer")?;
+                let curves = match args.get("curves") {
+                    None => None,
+                    Some(Value::Array(list)) if list.len() <= 64 => Some(
+                        list.iter()
+                            .map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or("curves must be strings")?,
+                    ),
+                    _ => return Err("curves must be an array of at most 64 names".into()),
+                };
+                plugins
+                    .iter()
+                    .find_map(|p| p.readonly_capture(id, curves.as_deref()))
+                    .unwrap_or_else(|| Err("Chart plugin unavailable".into()))
             }
             _ => Err("unsupported operation; read-only queries only".into()),
         }
     }
+}
+
+const NOT_IN_CHART: &str = "variable is not present in Chart; add it manually to collect history";
+const HISTORY_TIME_NOTE: &str = "time_s is relative to the acquisition timer, not UTC. Historical points do not prove current target state.";
+/// Upper bound of points in one batch reply (about 4 MB of JSON).
+const MAX_BATCH_POINTS: usize = 200_000;
+
+fn history_query(
+    args: &Value,
+    limit: usize,
+    columns: bool,
+) -> Result<crate::ui::plugin::HistoryQuery, String> {
+    let seconds = args
+        .get("seconds")
+        .map(|v| v.as_f64().unwrap_or(f64::NAN))
+        .unwrap_or(10.0);
+    if !seconds.is_finite() || seconds <= 0.0 || seconds > 86400.0 {
+        return Err("seconds must be in (0,86400]".into());
+    }
+    let before_s = match args.get("before_s") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or("before_s must be a finite number")?,
+        ),
+    };
+    Ok(crate::ui::plugin::HistoryQuery {
+        seconds,
+        limit,
+        before_s,
+        columns,
+    })
 }
 
 fn integer(
@@ -294,7 +396,7 @@ impl ReadService {
             options.mode(0o600);
         }
         let mut file = options.open(&path).map_err(|e| e.to_string())?;
-        let metadata = json!({"session_id":session_id,"pid":pid,"port":port,"token":token,"started_at_ms":now_ms(),"server_version":"2.2.0","supports_guarded_write":true});
+        let metadata = json!({"session_id":session_id,"pid":pid,"port":port,"token":token,"started_at_ms":now_ms(),"server_version":"2.3.0","supports_guarded_write":true});
         if let Err(error) = file.write_all(metadata.to_string().as_bytes()) {
             drop(file);
             let _ = std::fs::remove_file(&path);
@@ -432,11 +534,17 @@ fn serve(
                 "list_variables",
                 "read_variables",
                 "get_history",
+                "get_history_batch",
+                "list_chart_curves",
+                "list_captures",
+                "get_capture",
+                "set_trigger",
                 "get_write_permissions",
                 "write_variable",
                 "get_write_result",
             ]
             .contains(&request.method.as_str())
+                && !crate::app::CONTROL_METHODS.contains(&request.method.as_str())
             {
                 json!({"ok":false,"error":"operation not supported"})
             } else {
@@ -476,8 +584,14 @@ fn serve(
         }
         _ => json!({"ok":false,"error":"invalid request or authentication failed"}),
     };
-    serde_json::to_writer(&mut stream, &result).map_err(|e| e.to_string())?;
-    stream.write_all(b"\n").map_err(|e| e.to_string())
+    // Serialize first: writing serde output straight to the socket issues one
+    // small write per token, which is slow for multi-megabyte history replies.
+    let mut reply = serde_json::to_vec(&result).map_err(|e| e.to_string())?;
+    reply.push(b'\n');
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    stream.write_all(&reply).map_err(|e| e.to_string())
 }
 
 fn token_matches(input: &str, expected: &str) -> bool {

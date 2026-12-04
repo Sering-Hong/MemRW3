@@ -643,6 +643,155 @@ fn materialize_candidate_node(
     })
 }
 
+/// Kind of a symbol-tree node as reported to the AI interface.
+fn symbol_kind(node: &dwarf::types::TreeNode) -> &'static str {
+    match node.basic_type {
+        dwarf::types::BasicType::ArrayElem(_, _) => "array",
+        _ if !node.children.is_empty() => "struct",
+        _ if dwarf::types::basic_type_to_extend(&node.basic_type)
+            != dwarf::types::ExtendType::Other =>
+        {
+            "scalar"
+        }
+        _ => "other",
+    }
+}
+
+impl VariableTreePanel {
+    pub fn has_symbols(&self) -> bool {
+        self.dwarf_state
+            .cus
+            .iter()
+            .any(|cu| !cu.variables.is_empty())
+    }
+
+    /// Case-insensitive search over full variable paths of the loaded ELF.
+    /// All whitespace-separated terms must appear in the path. Arrays are
+    /// reported once with their element count; their fields use index `[0]`.
+    pub fn ai_search_symbols(
+        &self,
+        query: &str,
+        limit: usize,
+        max_depth: usize,
+    ) -> serde_json::Value {
+        struct Search {
+            terms: Vec<String>,
+            limit: usize,
+            max_depth: usize,
+            rows: Vec<serde_json::Value>,
+            total: usize,
+        }
+        fn visit(
+            node: &dwarf::types::TreeNode,
+            path: String,
+            address: u64,
+            depth: usize,
+            ctx: &mut Search,
+        ) {
+            let lower = path.to_lowercase();
+            if ctx.terms.iter().all(|t| lower.contains(t.as_str())) {
+                ctx.total += 1;
+                if ctx.rows.len() < ctx.limit {
+                    let count = match node.basic_type {
+                        dwarf::types::BasicType::ArrayElem(_, count) => Some(count),
+                        _ => None,
+                    };
+                    ctx.rows.push(serde_json::json!({
+                        "path": path, "kind": symbol_kind(node), "type": node.type_name,
+                        "size": node.size, "address": format!("0x{address:08X}"), "count": count,
+                    }));
+                }
+            }
+            if depth >= ctx.max_depth {
+                return;
+            }
+            let is_array = matches!(node.basic_type, dwarf::types::BasicType::ArrayElem(_, _));
+            for child in &node.children {
+                let (child_path, child_address) = if is_array {
+                    (format!("{path}[0]"), address)
+                } else if child.name.starts_with('[') {
+                    (
+                        format!("{path}{}", child.name),
+                        address.wrapping_add(child.address),
+                    )
+                } else {
+                    (
+                        format!("{path}.{}", child.name),
+                        address.wrapping_add(child.address),
+                    )
+                };
+                visit(child, child_path, child_address, depth + 1, ctx);
+            }
+        }
+        let mut ctx = Search {
+            terms: query.split_whitespace().map(str::to_lowercase).collect(),
+            limit,
+            max_depth,
+            rows: Vec::new(),
+            total: 0,
+        };
+        for cu in &self.dwarf_state.cus {
+            for var in &cu.variables {
+                visit(var, var.name.clone(), var.address, 0, &mut ctx);
+            }
+        }
+        serde_json::json!({
+            "elf_path": self.loaded_elf_path,
+            "total_matches": ctx.total,
+            "returned": ctx.rows.len(),
+            "symbols": ctx.rows,
+            "note": "array fields are listed with index [0]; use any index below count when adding",
+        })
+    }
+
+    /// Resolve one full variable path (e.g. `launcher_dial.state` or
+    /// `motor[2].speed`) to a candidate the Table/Chart can add.
+    pub fn ai_candidate(&mut self, path: &str, label: &str) -> Result<VariableCandidate, String> {
+        if !self.has_symbols() {
+            return Err("no ELF symbols loaded; load a config or call load_elf first".into());
+        }
+        let path = path.trim();
+        let levels = dwarf::types::expand_bracket_path(path);
+        let node_id = match self.dwarf_state.trace_exact(&levels).as_slice() {
+            [id] => *id,
+            [] => {
+                return Err(format!(
+                    "{path}: not found in ELF symbols; try search_symbols"
+                ));
+            }
+            many => {
+                return Err(format!(
+                    "{path}: matches {} symbols; use a more specific path",
+                    many.len()
+                ));
+            }
+        };
+        self.dwarf_state.apply_array_path(node_id, &levels);
+        let node = self
+            .dwarf_state
+            .find_node_by_id(node_id)
+            .ok_or("symbol disappeared while resolving")?;
+        let address = self
+            .dwarf_state
+            .compute_extend_address(node_id)
+            .unwrap_or(node.address);
+        let name = self.dwarf_state.compute_extend_name(node_id);
+        let label = if label.trim().is_empty() {
+            name.clone()
+        } else {
+            label.trim().to_owned()
+        };
+        let mut candidate = materialize_candidate_node(&node, label, name, address)?;
+        if candidate.children.is_empty() && candidate.ext_type == dwarf::types::ExtendType::Other {
+            return Err(format!("{path}: type {} is not readable", node.type_name));
+        }
+        if let Some(size) = extend_type_size(&candidate.ext_type) {
+            candidate.size = size;
+        }
+        Ok(candidate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use eframe::egui;
@@ -784,5 +933,75 @@ mod tests {
         assert!(!panel.is_open_in(egui::ViewportId::ROOT));
         panel.close_in(popout);
         assert!(!panel.is_open_in(popout));
+    }
+
+    fn ai_panel() -> VariableTreePanel {
+        let mut proto = node(5, "[0]", BasicType::U16, 0, 2, Vec::new());
+        proto.parent_id = Some(4);
+        let mut samples = node(
+            4,
+            "samples",
+            BasicType::ArrayElem(Box::new(BasicType::U16), 3),
+            8,
+            6,
+            vec![proto],
+        );
+        samples.parent_id = Some(1);
+        let mut state = node(2, "state", BasicType::U8, 0, 1, Vec::new());
+        state.parent_id = Some(1);
+        let mut speed = node(3, "speed", BasicType::Float, 4, 4, Vec::new());
+        speed.parent_id = Some(1);
+        let root = node(
+            1,
+            "launcher_dial",
+            BasicType::Struct("Dial".into()),
+            0x2000_0100,
+            14,
+            vec![state, speed, samples],
+        );
+        let cu = crate::dwarf::types::CuInfo {
+            cu_name: "launcher.c".into(),
+            variables: vec![root],
+            dir_id: 0,
+        };
+        VariableTreePanel::new(crate::dwarf::types::DwarfState::new(vec![cu]))
+    }
+
+    #[test]
+    fn ai_symbol_search_matches_all_terms_and_reports_arrays() {
+        let panel = ai_panel();
+        let found = panel.ai_search_symbols("DIAL state", 50, 6);
+        assert_eq!(found["total_matches"], 1);
+        assert_eq!(found["symbols"][0]["path"], "launcher_dial.state");
+        assert_eq!(found["symbols"][0]["kind"], "scalar");
+        assert_eq!(found["symbols"][0]["address"], "0x20000100");
+        let arrays = panel.ai_search_symbols("samples", 50, 6);
+        assert_eq!(arrays["symbols"][0]["kind"], "array");
+        assert_eq!(arrays["symbols"][0]["count"], 3);
+        assert_eq!(arrays["symbols"][1]["path"], "launcher_dial.samples[0]");
+        let limited = panel.ai_search_symbols("launcher", 2, 6);
+        assert_eq!(limited["returned"], 2);
+        assert_eq!(limited["total_matches"], 5);
+    }
+
+    #[test]
+    fn ai_candidate_resolves_scalars_structs_and_array_elements() {
+        let mut panel = ai_panel();
+        let speed = panel.ai_candidate("launcher_dial.speed", "").unwrap();
+        assert_eq!(speed.name, "launcher_dial.speed");
+        assert_eq!(speed.address, 0x2000_0104);
+        assert_eq!(speed.ext_type, ExtendType::Float);
+        assert!(speed.is_readable());
+        let element = panel
+            .ai_candidate("launcher_dial.samples[2]", "第三个")
+            .unwrap();
+        assert_eq!(element.address, 0x2000_010C);
+        assert_eq!(element.label, "第三个");
+        assert_eq!(element.size, 2);
+        let whole = panel.ai_candidate("launcher_dial", "拨盘").unwrap();
+        assert_eq!(whole.children.len(), 3);
+        assert!(panel.ai_candidate("launcher_dial.nope", "").is_err());
+        let mut empty = VariableTreePanel::new(crate::dwarf::types::DwarfState::new(Vec::new()));
+        assert!(empty.ai_candidate("x", "").is_err());
     }
 }

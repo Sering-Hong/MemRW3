@@ -19,6 +19,10 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
+#[path = "ai_control.rs"]
+mod ai_control;
+pub(crate) use ai_control::CONTROL_METHODS;
+
 pub struct MemRW3App {
     dock: DockLayoutState,
     background: ui::workspace::Background,
@@ -141,14 +145,16 @@ impl MemRW3App {
     }
 
     fn process_ai_queries(&mut self, frame_data: &FrameData) {
-        let Some(service) = &self.ai_service else {
+        // Taken out for the duration so control requests can borrow the whole app.
+        let Some(service) = self.ai_service.take() else {
             return;
         };
         self.ai_values
             .observe(&self.session.config.pool, frame_data);
         let status = serde_json::json!({
             "session_id":service.session_id,"pid":std::process::id(),"readonly":!self.ai_writes.enabled(),
-            "server_version":"2.2.0","ai_write_enabled":self.ai_writes.enabled(),
+            "server_version":"2.3.0","ai_write_enabled":self.ai_writes.enabled(),
+            "sampling_hz":self.session.sampling_hz,
             "connection_pending":self.connection_pending,
             "generated_at_ms":crate::ai_readonly::now_ms(),"connected":self.session.connected,
             "running":self.session.is_running(),
@@ -158,26 +164,34 @@ impl MemRW3App {
             "table_paused":self.dock.is_plugin_paused("table"),
             "variable_count":self.session.config.pool.iter().count(),
         });
-        let journal = &mut self.journal;
-        let writes = &mut self.ai_writes;
-        let next_id = &mut self.next_request_id;
-        let worker = &self.probe_worker;
         service.process(|method, args, deadline| match method {
-            "get_write_permissions" => Ok(writes.permissions(&self.session.config.pool)),
-            "get_write_result" => writes.result(args),
+            "get_write_permissions" => Ok(self.ai_writes.permissions(&self.session.config.pool)),
+            // Host-side Chart trigger only; never reaches the probe or target.
+            "set_trigger" => self
+                .plugins
+                .iter_mut()
+                .find_map(|plugin| plugin.ai_set_trigger(args))
+                .unwrap_or_else(|| Err("Chart plugin unavailable".into())),
+            "get_write_result" => self.ai_writes.result(args),
             "write_variable" => {
-                let id = *next_id;
-                *next_id = next_id.wrapping_add(1);
-                let result =
-                    writes.submit(args, &self.session.config.pool, &status, id, |mut spec| {
+                let id = self.next_request_id;
+                self.next_request_id = id.wrapping_add(1);
+                let worker = &self.probe_worker;
+                let result = self.ai_writes.submit(
+                    args,
+                    &self.session.config.pool,
+                    &status,
+                    id,
+                    |mut spec| {
                         spec.expires_at = deadline;
                         worker.send(ProbeCommand::GuardedAiWrite { spec })
-                    });
+                    },
+                );
                 if let Ok(record) = &result {
                     if record["probe_request_id"].as_u64() == Some(id)
-                        && !journal.records.iter().any(|r| r.id == id)
+                        && !self.journal.records.iter().any(|r| r.id == id)
                     {
-                        journal.submitted(
+                        self.journal.submitted(
                             id,
                             "AI",
                             record["variable_name"]
@@ -191,7 +205,7 @@ impl MemRW3App {
                             args["value"].as_str().unwrap_or("未知").into(),
                         );
                         if record["state"] != "pending" {
-                            journal.finished(
+                            self.journal.finished(
                                 id,
                                 Err(record["error"].as_str().unwrap_or("未提交").into()),
                                 false,
@@ -201,14 +215,18 @@ impl MemRW3App {
                 }
                 result
             }
-            _ => self.ai_values.query(
-                method,
-                args,
-                &self.session.config.pool,
-                &self.plugins,
-                &status,
-            ),
+            _ => match self.ai_control(method, args) {
+                Some(result) => result,
+                None => self.ai_values.query(
+                    method,
+                    args,
+                    &self.session.config.pool,
+                    &self.plugins,
+                    &status,
+                ),
+            },
         });
+        self.ai_service = Some(service);
     }
 
     pub fn sync_connect(&mut self) {
@@ -1205,7 +1223,22 @@ impl MemRW3App {
             .set_file_name("memrw3_config.json")
             .save_file();
         let Some(path) = path else { return };
+        match self.save_config_to(&path) {
+            Ok(()) => {
+                self.toasts
+                    .success("配置已保存")
+                    .duration(Some(Duration::from_secs(2)));
+            }
+            Err(error) => {
+                self.toasts
+                    .error(error)
+                    .duration(Some(Duration::from_secs(5)));
+            }
+        }
+    }
 
+    /// Write the current workspace, variables and plugin settings to `path`.
+    pub fn save_config_to(&mut self, path: &std::path::Path) -> Result<(), String> {
         let config = SaveConfig {
             workspace: Some(self.dock.workspace.clone()),
             sidebar: Some(self.side_panel.to_saved()),
@@ -1236,25 +1269,9 @@ impl MemRW3App {
                 .collect(),
         };
 
-        match serde_json::to_string_pretty(&config) {
-            Ok(json) => match std::fs::write(&path, json) {
-                Ok(()) => {
-                    self.toasts
-                        .success("配置已保存")
-                        .duration(Some(Duration::from_secs(2)));
-                }
-                Err(e) => {
-                    self.toasts
-                        .error(format!("保存配置失败: {e}"))
-                        .duration(Some(Duration::from_secs(5)));
-                }
-            },
-            Err(e) => {
-                self.toasts
-                    .error(format!("序列化配置失败: {e}"))
-                    .duration(Some(Duration::from_secs(5)));
-            }
-        }
+        let json =
+            serde_json::to_string_pretty(&config).map_err(|e| format!("序列化配置失败: {e}"))?;
+        std::fs::write(path, json).map_err(|e| format!("保存配置失败: {e}"))
     }
 
     pub fn load_config(&mut self) {
@@ -1268,22 +1285,23 @@ impl MemRW3App {
             .add_filter("JSON", &["json"])
             .pick_file();
         let Some(path) = path else { return };
-
-        let Ok(json) = std::fs::read_to_string(&path) else {
+        if let Err(error) = self.load_config_from(&path) {
             self.toasts
-                .error("读取配置文件失败")
-                .duration(Some(Duration::from_secs(3)));
-            return;
-        };
-        let config: SaveConfig = match serde_json::from_str(&json) {
-            Ok(c) => c,
-            Err(e) => {
-                self.toasts
-                    .error(format!("解析 JSON 失败: {e}"))
-                    .duration(Some(Duration::from_secs(5)));
-                return;
-            }
-        };
+                .error(error)
+                .duration(Some(Duration::from_secs(10)))
+                .closable(true);
+        }
+    }
+
+    /// Replace variables, plugins and workspace from a saved configuration.
+    /// Nothing changes unless the whole file loads and traces successfully.
+    pub fn load_config_from(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.session.connected || self.session.is_running() || self.is_flashing() {
+            return Err("请先停止采集并断开目标设备，再加载配置".into());
+        }
+        let json = std::fs::read_to_string(path).map_err(|e| format!("读取配置文件失败: {e}"))?;
+        let config: SaveConfig =
+            serde_json::from_str(&json).map_err(|e| format!("解析 JSON 失败: {e}"))?;
 
         let mut new_pool = VariablePool::default();
         for sv in &config.variables {
@@ -1303,39 +1321,20 @@ impl MemRW3App {
         let mut seen_plugin_ids = std::collections::HashSet::new();
         for saved_plugin in &config.plugins {
             if !seen_plugin_ids.insert(saved_plugin.plugin_id.as_str()) {
-                self.toasts
-                    .error(format!("配置包含重复插件项: {}", saved_plugin.plugin_id))
-                    .duration(Some(Duration::from_secs(8)));
-                return;
+                return Err(format!("配置包含重复插件项: {}", saved_plugin.plugin_id));
             }
             match new_plugins
                 .iter_mut()
                 .find(|plugin| plugin.id() == saved_plugin.plugin_id)
             {
                 Some(plugin) => {
-                    if let Err(e) = plugin.load_config(&saved_plugin.payload, &mut new_pool) {
-                        self.toasts
-                            .error(e)
-                            .duration(Some(Duration::from_secs(10)))
-                            .closable(true);
-                        return;
-                    }
+                    plugin.load_config(&saved_plugin.payload, &mut new_pool)?;
                 }
                 None => skipped_plugins.push(saved_plugin.plugin_id.clone()),
             }
         }
 
-        let new_dwarf_state =
-            match VariableTreePanel::prepare_config(&config.elf_path, &mut new_pool) {
-                Ok(dwarf_state) => dwarf_state,
-                Err(error) => {
-                    self.toasts
-                        .error(error)
-                        .duration(Some(Duration::from_secs(10)))
-                        .closable(true);
-                    return;
-                }
-            };
+        let new_dwarf_state = VariableTreePanel::prepare_config(&config.elf_path, &mut new_pool)?;
 
         if let Some(workspace) = config.workspace {
             self.dock.workspace = workspace;
@@ -1371,6 +1370,7 @@ impl MemRW3App {
             .success("配置已加载")
             .duration(Some(Duration::from_secs(2)));
         self.rebuild_slots();
+        Ok(())
     }
 }
 
