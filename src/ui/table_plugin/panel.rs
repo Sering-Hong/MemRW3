@@ -16,6 +16,10 @@ use crate::ui::plugin::{
 };
 use crate::ui::theme;
 
+#[path = "table_ai.rs"]
+mod table_ai;
+pub use table_ai::Selector;
+
 pub struct TablePluginState {
     roots: Vec<TableNode>,
     next_node_id: u64,
@@ -99,6 +103,10 @@ enum SavedTablePayload {
 impl MemRWPlugin for TablePluginState {
     fn id(&self) -> &'static str {
         "table"
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn title(&self) -> &'static str {

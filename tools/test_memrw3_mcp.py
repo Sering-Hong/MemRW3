@@ -13,13 +13,17 @@ spec = importlib.util.spec_from_file_location("memrw3_mcp", pathlib.Path(__file_
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
+READ_ONLY = {"list_sessions", "get_status", "list_variables", "read_variables", "get_history", "list_chart_curves",
+             "list_captures", "get_capture", "history_summary", "get_write_permissions", "get_write_result",
+             "search_symbols", "list_table"}
+
 class ProtocolTests(unittest.TestCase):
     def test_handshake_and_readonly_tools(self):
         result = m.dispatch({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2024-11-05"}})
         self.assertEqual(result["result"]["protocolVersion"], "2024-11-05")
         tools = m.dispatch({"id":2, "method":"tools/list"})["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"list_sessions", "get_status", "list_variables", "read_variables", "get_history", "list_chart_curves", "list_captures", "get_capture", "set_trigger", "history_summary", "export_history", "get_write_permissions", "write_variable", "get_write_result", "pid_begin", "pid_snapshot", "pid_apply", "pid_accept", "pid_rollback", "pid_end"})
-        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools if t["name"] not in ("write_variable", "export_history", "set_trigger") and not t["name"].startswith("pid_")))
+        self.assertEqual({t["name"] for t in tools}, {"list_sessions", "get_status", "list_variables", "read_variables", "get_history", "list_chart_curves", "list_captures", "get_capture", "set_trigger", "history_summary", "export_history", "search_symbols", "list_table", "add_variables", "remove_variables", "set_variables_enabled", "set_table_refresh", "set_curve", "clear_chart", "set_plugin_paused", "set_acquisition", "connect", "disconnect", "delete_captures", "save_captures", "load_config", "save_config", "load_elf", "get_write_permissions", "write_variable", "get_write_result", "pid_begin", "pid_snapshot", "pid_apply", "pid_accept", "pid_rollback", "pid_end"})
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools if t["name"] not in ("write_variable", "export_history", "set_trigger") and t["name"] in READ_ONLY and not t["name"].startswith("pid_")))
         self.assertFalse(next(t for t in tools if t["name"] == "write_variable")["annotations"]["readOnlyHint"])
 
     def test_notifications_have_no_response(self):
@@ -68,6 +72,23 @@ class HistoryToolTests(unittest.TestCase):
         with mock.patch.object(m, "select_session", return_value={}), mock.patch.object(m, "query_local", return_value={"armed": True}) as query:
             self.assertTrue(m.call_tool("set_trigger", args)["armed"])
         self.assertEqual(query.call_args.args[1:], ("set_trigger", args))
+
+class ControlToolTests(unittest.TestCase):
+    def test_control_tools_pass_through_and_are_marked_by_risk(self):
+        tools = {t["name"]: t for t in m.TOOLS}
+        for name in ("search_symbols", "list_table"):
+            self.assertTrue(tools[name]["annotations"]["readOnlyHint"])
+        for name in ("remove_variables", "clear_chart", "delete_captures", "load_config"):
+            self.assertTrue(tools[name]["annotations"]["destructiveHint"], name)
+        for name in ("add_variables", "set_acquisition", "connect", "save_config"):
+            self.assertFalse(tools[name]["annotations"]["readOnlyHint"], name)
+            self.assertFalse(tools[name]["annotations"]["destructiveHint"], name)
+        args = {"items": ["launcher_dial.state", {"path": "dail_motor.speed", "comment": "转速"}], "to": "chart"}
+        with mock.patch.object(m, "select_session", return_value={}), mock.patch.object(m, "query_local", return_value={"results": []}) as query:
+            m.call_tool("add_variables", args)
+        self.assertEqual(query.call_args.args[1:], ("add_variables", args))
+        with self.assertRaises(ValueError):
+            m.call_tool("set_acquisition", {})
 
 class TransportTests(unittest.TestCase):
     def test_authenticated_loopback_response_and_multiple_instances(self):
@@ -119,7 +140,7 @@ class TransportTests(unittest.TestCase):
         replies = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual(len(replies), 3)
         self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(replies[1]["result"]["tools"]), 20)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 37)
         self.assertTrue(replies[2]["result"]["isError"])
 
 if __name__ == "__main__":

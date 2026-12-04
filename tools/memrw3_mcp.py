@@ -66,12 +66,15 @@ def query_local(session, method, arguments):
         if not raw.endswith(b"\n") or len(raw) > MAX_REPLY:
             raise ValueError("invalid or oversized MemRW3 response")
         response = json.loads(raw)
-        if not response.get("ok"):
-            raise ValueError(response.get("error", "MemRW3 query failed"))
-        return response["data"]
     except (OSError, ValueError, KeyError) as error:
         # Never include the token or transport request in diagnostics.
         raise ValueError(f"MemRW3 读取失败：{error}；请确认新版软件仍运行且窗口能够响应。") from None
+    if not isinstance(response, dict) or not response.get("ok"):
+        # The software answered: report its own message, not a transport failure.
+        raise ValueError(str(response.get("error", "MemRW3 query failed") if isinstance(response, dict) else "invalid MemRW3 response"))
+    if "data" not in response:
+        raise ValueError("invalid MemRW3 response")
+    return response["data"]
 
 
 def tool(name, description, properties=None, required=None):
@@ -184,6 +187,54 @@ for definition in TOOLS:
         definition["annotations"]["idempotentHint"] = False
 
 
+_ITEMS = {"type": "array", "minItems": 1, "maxItems": 64, "description": "变量ID、完整变量路径（如 launcher_dial.state、motor[2].speed），或 {path|variable_id, label, comment}",
+          "items": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "string"},
+                              {"type": "object", "properties": {"variable_id": {"type": "integer", "minimum": 0}, "path": {"type": "string"},
+                                                                 "label": {"type": "string"}, "comment": {"type": "string"}}, "additionalProperties": False}]}}
+_PATH = {"type": "string", "description": "绝对路径"}
+CONTROL_TOOLS = [
+    tool("search_symbols", "在已加载 ELF 的符号里搜索变量完整路径（空格分隔的关键词须全部命中，不区分大小写）。返回路径、类型、大小、地址；数组给元素个数，字段用 [0] 表示。", {
+        "query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        "max_depth": {"type": "integer", "minimum": 0, "maximum": 8, "description": "展开结构体的层数，默认4"}}, ["query"]),
+    tool("list_table", "列出 Table 里的变量：ID、路径、显示名、注释、是否启用轮询、刷新率、是否同时在 Chart 采集。"),
+    tool("add_variables", "按完整变量路径把变量加入 Table / Chart（与界面“添加到 Table / Chart”相同）。结构体加入 Table 时整组展开；加入 Chart 时展开为各数值字段曲线（每项最多32条）。不访问目标，开始采集后才有数据。", {
+        "items": _ITEMS, "to": {"type": "string", "enum": ["table", "chart", "both"], "description": "默认 table"}}, ["items"]),
+    tool("remove_variables", "从 Table 移除顶层条目和/或从 Chart 移除曲线（与界面删除按钮相同，曲线历史随之丢弃）。Table 只能删顶层条目，删字段请用 set_variables_enabled 关闭。", {
+        "items": _ITEMS, "from": {"type": "string", "enum": ["table", "chart", "both"], "description": "默认 both"}}, ["items"]),
+    tool("set_variables_enabled", "开/关 Table 里变量的轮询（与勾选框相同）；对结构体条目整组生效。关掉不需要的变量可减轻采集负担。", {
+        "items": _ITEMS, "enabled": {"type": "boolean"}}, ["items", "enabled"]),
+    tool("set_table_refresh", "设置 Table 变量的刷新率 1..60 Hz（显示与轮询频率）。", {
+        "items": _ITEMS, "refresh_hz": {"type": "integer", "minimum": 1, "maximum": 60}}, ["items", "refresh_hz"]),
+    tool("set_curve", "修改一条 Chart 曲线：是否显示、名称、注释、保留点数（0=保留全部，N=只留最新N点）。", {
+        "variable_id": {"type": "integer", "minimum": 0}, "visible": {"type": "boolean"}, "curve_name": {"type": "string"},
+        "comment": {"type": "string"}, "buffer_size": {"type": "integer", "minimum": 0, "maximum": 100000000}}, ["variable_id"]),
+    tool("clear_chart", "清空 Chart 全部曲线历史并重置时间基（与“清空”按钮相同）；已抓取的片段保留。"),
+    tool("set_plugin_paused", "暂停/恢复 Chart 或 Table 面板的刷新（数据保留，采集本身继续）。", {
+        "plugin": {"type": "string", "enum": ["chart", "table"]}, "paused": {"type": "boolean"}}, ["plugin", "paused"]),
+    tool("set_acquisition", "开始/暂停采集（与“开始/暂停”按钮相同，只读目标内存）。开始前须已连接。", {
+        "running": {"type": "boolean"}}, ["running"]),
+    tool("connect", "按软件当前探针设置连接目标（与“连接”按钮相同：普通 attach，不复位、不暂停目标）。异步，之后查 get_status.connected。"),
+    tool("disconnect", "断开探针（与“断开”按钮相同），采集随之停止。"),
+    tool("delete_captures", "删除触发抓取片段：ids 指定，或 all=true 全部删除。", {
+        "ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "maxItems": 64}, "all": {"type": "boolean"}}),
+    tool("save_captures", "把抓取片段保存为 MemRW3 捕获文件（.json，界面“打开…”可载入）。不给 ids 则保存全部。", {
+        "path": _PATH, "ids": {"type": "array", "items": {"type": "integer", "minimum": 0}, "maxItems": 64},
+        "overwrite": {"type": "boolean"}}, ["path"]),
+    tool("load_config", "加载 MemRW3 配置 JSON（替换当前变量、Table、Chart 与工作区）。要求已断开且未在采集；失败时保持原状。", {
+        "path": _PATH}, ["path"]),
+    tool("save_config", "把当前变量、Table、Chart、触发设置与工作区保存为配置 JSON。已存在的文件需 overwrite=true。", {
+        "path": _PATH, "overwrite": {"type": "boolean"}}, ["path"]),
+    tool("load_elf", "加载 ELF/AXF 以搜索和添加变量（与界面加载程序相同，不烧录）。已在列表中的变量地址不自动重定位，需重新加载配置。", {
+        "path": _PATH}, ["path"]),
+]
+_DESTRUCTIVE = {"remove_variables", "clear_chart", "delete_captures", "load_config"}
+for definition in CONTROL_TOOLS:
+    if definition["name"] not in ("search_symbols", "list_table"):
+        definition["annotations"] = {"readOnlyHint": False, "destructiveHint": definition["name"] in _DESTRUCTIVE,
+                                     "idempotentHint": False, "openWorldHint": False}
+TOOLS.extend(CONTROL_TOOLS)
+
+
 def call_tool(name, arguments):
     definition = next((t for t in TOOLS if t["name"] == name), None)
     if definition is None:
@@ -229,7 +280,7 @@ def dispatch(request):
         version = params.get("protocolVersion")
         reply["result"] = {"protocolVersion": version if isinstance(version, str) and version in PROTOCOLS else "2025-11-25",
                            "capabilities": {"tools": {}}, "serverInfo": {"name": "memrw3", "version": "2.3.0"},
-                           "instructions": "MemRW3 starts with read/write access to all loaded numeric variables; no GUI enable switch, allowlist or manual range authorization is needed. Write only for a user-requested parameter change after checking current variable identity and values. Supply an expected old value and unique request_key; poll get_write_result. Never retry uncertain writes automatically. For PID trials use pid_begin/snapshot/apply/accept/rollback/end. Change one gain per trial, respect max_step and observation time. A checkpoint is not proof of stability; never guess safety thresholds. No probe connection, halt, reset or flash tools."}
+                           "instructions": "MemRW3 starts with read/write access to all loaded numeric variables; no GUI enable switch, allowlist or manual range authorization is needed. Software control tools (variables in Table/Chart, acquisition, captures, configs) act like the matching GUI buttons and never flash, reset or halt the target. Write only for a user-requested parameter change after checking current variable identity and values. Supply an expected old value and unique request_key; poll get_write_result. Never retry uncertain writes automatically. For PID trials use pid_begin/snapshot/apply/accept/rollback/end. Change one gain per trial, respect max_step and observation time. A checkpoint is not proof of stability; never guess safety thresholds. No probe connection, halt, reset or flash tools."}
     elif method == "ping":
         reply["result"] = {}
     elif method == "tools/list":

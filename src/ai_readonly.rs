@@ -544,6 +544,7 @@ fn serve(
                 "get_write_result",
             ]
             .contains(&request.method.as_str())
+                && !crate::app::CONTROL_METHODS.contains(&request.method.as_str())
             {
                 json!({"ok":false,"error":"operation not supported"})
             } else {

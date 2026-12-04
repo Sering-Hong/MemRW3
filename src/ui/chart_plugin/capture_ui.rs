@@ -179,6 +179,18 @@ impl CaptureState {
         self.status = "等待触发…".into();
     }
 
+    /// Delete captures by id, or all when `ids` is None. Returns how many were removed.
+    pub fn ai_delete(&mut self, ids: Option<&[u64]>) -> usize {
+        let before = self.captures.len();
+        match ids {
+            None => self.captures.clear(),
+            Some(ids) => self.captures.retain(|c| !ids.contains(&c.id)),
+        }
+        let kept: HashSet<u64> = self.captures.iter().map(|c| c.id).collect();
+        self.checked.retain(|id| kept.contains(id));
+        before - self.captures.len()
+    }
+
     pub fn status_text(&self) -> &str {
         &self.status
     }

@@ -34,6 +34,10 @@ impl DockLayoutState {
         self.paused.get(plugin_id).copied().unwrap_or(false)
     }
 
+    pub fn set_plugin_paused(&mut self, plugin_id: &str, paused: bool) {
+        self.paused.insert(plugin_id.to_owned(), paused);
+    }
+
     fn toggle_plugin_paused(&mut self, plugin_id: &str) {
         let paused = !self.is_plugin_paused(plugin_id);
         self.paused.insert(plugin_id.to_owned(), paused);

@@ -11,6 +11,9 @@ use crate::ui::theme;
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points};
 use serde::{Deserialize, Serialize};
+
+#[path = "chart_ai.rs"]
+mod chart_ai;
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
@@ -301,6 +304,10 @@ fn default_retain_all() -> bool {
 impl MemRWPlugin for ChartPluginState {
     fn id(&self) -> &'static str {
         "chart"
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn title(&self) -> &'static str {

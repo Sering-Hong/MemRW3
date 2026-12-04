@@ -194,6 +194,11 @@ pub trait MemRWPlugin {
         None
     }
 
+    /// Concrete plugin access for AI control operations (Table/Chart).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
     /// Configure and arm/disarm the host-side trigger. Host UI state only; never touches the target.
     fn ai_set_trigger(&mut self, _args: &Value) -> Option<Result<Value, String>> {
         None
