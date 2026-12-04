@@ -1,5 +1,13 @@
 # 版本记录
 
+## 2026-12-04 · AI 协作：批量读数、AI 操作软件
+
+- AI 接口（本机 token 认证 socket + `tools/memrw3_mcp.py`，接口版本 2.3.0）读数据提速：`history_summary` 一次批量读多条曲线并在本机统计（按状态分段、事件条件、向前翻窗），`export_history` 对齐导出 CSV；原生端新增批量历史、`before_s` 翻页、两列格式，回复一次写出。
+- 新增 `list_chart_curves`（含实际采样率）、触发捕获 `set_trigger` / `list_captures` / `get_capture`（参数快照、两次对比）。
+- AI 可操作软件（与界面按钮等效，只改上位机状态）：搜符号、加/删/开关 Table 与 Chart 变量、刷新率、曲线设置、清空、暂停面板、开始/暂停采集、连接/断开（普通 attach）、删除/保存捕获、加载/保存配置、加载 ELF。不提供烧录、复位、halt、写寄存器；写变量仍走受控写入。
+- 新增 `skills/memrw3-config`（Claude Code 技能：配置生成 + AI 协作调参流程），复制到 `~/.claude/skills/` 使用。
+- 243 项 Rust 测试、38 项 Python 测试通过；Windows 下未连接探针联调了软件侧操作。**connect 与采集未用 J-Link 实测，Linux 版未实机测试。**
+
 ## 2026-11-30 · J-Link 高速模式（HSS）
 
 - “Probe 设置 → 协议”新增“J-Link 高速 (HSS, SWD)”与采样率选项（500 Hz–10 kHz）。连接时运行时加载本机 SEGGER `JLink_x64.dll`，不打包、不新增依赖。

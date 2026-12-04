@@ -43,7 +43,8 @@ jobs:
           cp docs/Linux使用说明.md "$stage/开始使用-Linux.md"
           cp docs/开始使用.md README.md CHANGELOG.md LICENSE "$stage/"
           cp -r docs "$stage/docs"
-          cp tools/memrw3_mcp.py tools/pid_online.py "$stage/tools/"
+          cp tools/memrw3_mcp.py tools/pid_online.py tools/history_tools.py "$stage/tools/"
+          cp -r skills "$stage/skills"
           cp assets/MemRW3-pink.png "$stage/assets/"
           echo "--- 最高 glibc 符号版本"
           objdump -T "$stage/MemRW3" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
